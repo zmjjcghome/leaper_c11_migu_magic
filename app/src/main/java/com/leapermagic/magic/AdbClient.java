@@ -5,18 +5,21 @@ import java.net.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.math.BigInteger;
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
 import java.security.PublicKey;
-import java.security.spec.X509EncodedKeySpec;
+import java.security.interfaces.RSAPrivateCrtKey;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.InvalidKeySpecException;
+import java.security.spec.PKCS8EncodedKeySpec;
+import java.security.spec.RSAPublicKeySpec;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;  // ← 新增
-import java.security.spec.PKCS8EncodedKeySpec;
-import java.security.spec.X509EncodedKeySpec;
-import java.security.PrivateKey;
-import java.io.FileOutputStream;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -34,6 +37,8 @@ public class AdbClient {
     private static final int ADB_DEFAULT_PORT = 5555;
     private static final int CONNECT_TIMEOUT = 5000;
     private static final int READ_TIMEOUT = 30000;
+    /** 等待用户在车机上点击“允许 USB 调试”的最长时间 */
+    private static final int AUTH_CONFIRM_TIMEOUT = 120000;
     
     // ADB协议命令
     private static final String CMD_CONNECT = "host:connect:%s:%d";
@@ -69,23 +74,49 @@ public class AdbClient {
     private static final int AUTH_TYPE_RSAPUBLICKEY = 3;
     // ==================== RSA 持久化密钥配置 ====================
     private static volatile KeyPair sGlobalAdbKeyPair;
+    private static volatile File sGlobalAdbKeyDir;
+
+    /** Android adb 自定义 RSA 公钥格式常量（2048 位） */
+    private static final int ANDROID_PUBKEY_MODULUS_SIZE = 256;
+    private static final int ANDROID_PUBKEY_ENCODED_SIZE = 524; // 3 * uint32 + 2 * 256
+    private static final String ADB_KEY_COMMENT = "adbclient@android";
+
     /**
      * 默认密钥文件名，和PC adb保持一致
      */
     public static final String FILE_ADBKEY = "adbkey";
     public static final String FILE_ADBKEY_PUB = "adbkey.pub";
 
+    /**
+     * 应用启动时调用一次，保证后续 connect() 使用同一份持久化 key。
+     * @param keyStoreDir 建议使用 context.getFilesDir()
+     */
+    public static synchronized void initKeyStore(File keyStoreDir) throws Exception {
+        sGlobalAdbKeyDir = keyStoreDir;
+        loadOrCreatePersistentKeyPair(keyStoreDir);
+    }
+
 
 
     /**
-     * 获取全局复用ADB RSA密钥（内存缓存）
-     * 注意：不会做磁盘IO；优先使用 loadOrCreatePersistentKeyPair() 做持久化加载
+     * 获取全局复用ADB RSA密钥。
+     * 只要初始化过密钥目录，就优先从磁盘加载；加载失败直接报错，绝不悄悄换成新 key。
      */
     public static KeyPair getGlobalAdbKey() {
         if (sGlobalAdbKeyPair == null) {
             synchronized (AdbClient.class) {
                 if (sGlobalAdbKeyPair == null) {
-                    logD("RSA", "初始化内存全局RSA密钥（未持久化）");
+                    File keyDir = sGlobalAdbKeyDir;
+                    if (keyDir != null) {
+                        try {
+                            return loadOrCreatePersistentKeyPair(keyDir);
+                        } catch (Exception e) {
+                            logE("RSA", "加载持久化ADB密钥失败", e);
+                            throw new RuntimeException("加载持久化ADB密钥失败: " + e.getMessage(), e);
+                        }
+                    }
+                    // 只有未初始化密钥目录时才退回临时 key；正常 App 流程不会走到这里
+                    logW("RSA", "未初始化密钥目录，生成临时RSA密钥（不持久化）");
                     sGlobalAdbKeyPair = generateAdbKey();
                 }
             }
@@ -112,7 +143,7 @@ public class AdbClient {
     }
 
     /**
-     * 【持久化入口】加载磁盘adbkey，没有就生成并保存到本地；赋值给全局内存缓存
+     * 【持久化入口】加载磁盘adbkey，没有/损坏就生成并保存到本地；赋值给全局内存缓存
      * @param keyStoreDir 密钥存放目录，目录必须存在；Android建议使用context.getFilesDir()
      * @return KeyPair
      * @throws Exception IO / 密钥解析异常
@@ -122,14 +153,28 @@ public class AdbClient {
             throw new IOException("密钥目录不存在或者不是目录：" + keyStoreDir.getAbsolutePath());
         }
         synchronized (AdbClient.class) {
-            KeyPair loaded = readKeyPairFromFile(keyStoreDir);
+            sGlobalAdbKeyDir = keyStoreDir;
+
+            KeyPair loaded = null;
+            try {
+                loaded = readKeyPairFromFile(keyStoreDir);
+            } catch (Exception e) {
+                logW("RSA-Persist", "读取已有adbkey失败，将重新生成: " + e.getMessage());
+            }
+
             if (loaded != null) {
+                // 兼容旧版本：以前 adbkey.pub 写的是 X.509 格式，这里统一刷新成 Android adb 格式
+                try {
+                    savePublicKeyToFile(loaded, keyStoreDir);
+                } catch (Exception e) {
+                    logW("RSA-Persist", "刷新adbkey.pub失败: " + e.getMessage());
+                }
                 logI("RSA-Persist", "成功从磁盘加载adbkey密钥：" + keyStoreDir.getAbsolutePath());
                 sGlobalAdbKeyPair = loaded;
                 return loaded;
             }
-            // 文件不存在，生成新密钥并保存
-            logI("RSA-Persist", "磁盘无adbkey密钥，生成新RSA2048并持久化保存");
+
+            logI("RSA-Persist", "磁盘无有效adbkey密钥，生成新RSA2048并持久化保存");
             KeyPair newKey = generateAdbKey();
             saveKeyPairToFile(newKey, keyStoreDir);
             sGlobalAdbKeyPair = newKey;
@@ -138,61 +183,72 @@ public class AdbClient {
     }
 
     /**
-     * 从目录读取adbkey私钥 + adbkey.pub公钥，返回KeyPair；文件缺失返回null
+     * 从目录读取 adbkey 私钥；公钥优先从私钥推导。
+     * 文件缺失返回 null；私钥格式损坏抛异常，由 loadOrCreatePersistentKeyPair 重新生成。
      */
     public static KeyPair readKeyPairFromFile(File keyStoreDir) throws Exception {
         File privFile = new File(keyStoreDir, FILE_ADBKEY);
-        File pubFile = new File(keyStoreDir, FILE_ADBKEY_PUB);
-        if (!privFile.exists() || !pubFile.exists()) {
+        if (!privFile.exists()) {
             return null;
         }
-        // 1.读取私钥 PKCS#8
+
+        // 1. 读取私钥 PKCS#8
         byte[] privBytes = java.nio.file.Files.readAllBytes(privFile.toPath());
         PKCS8EncodedKeySpec privSpec = new PKCS8EncodedKeySpec(privBytes);
-        java.security.KeyFactory kf = java.security.KeyFactory.getInstance("RSA");
+        KeyFactory kf = KeyFactory.getInstance("RSA");
         PrivateKey privateKey = kf.generatePrivate(privSpec);
 
-        // 2.读取adbkey.pub文件，取出base64公钥部分（去掉后面 " adbclient@android"注释）
-        String pubText = new String(java.nio.file.Files.readAllBytes(pubFile.toPath()), StandardCharsets.UTF_8).trim();
-        String base64PubKey;
-        int spaceIdx = pubText.indexOf(' ');
-        if (spaceIdx > 0) {
-            base64PubKey = pubText.substring(0, spaceIdx);
+        // 2. 公钥优先从私钥推导，避免旧 adbkey.pub 格式错误导致加载失败
+        PublicKey publicKey;
+        if (privateKey instanceof RSAPrivateCrtKey) {
+            RSAPrivateCrtKey crt = (RSAPrivateCrtKey) privateKey;
+            publicKey = kf.generatePublic(new RSAPublicKeySpec(crt.getModulus(), crt.getPublicExponent()));
         } else {
-            base64PubKey = pubText;
+            File pubFile = new File(keyStoreDir, FILE_ADBKEY_PUB);
+            if (!pubFile.exists()) {
+                throw new InvalidKeySpecException("无法从私钥推导公钥，且 adbkey.pub 不存在");
+            }
+            String pubText = new String(java.nio.file.Files.readAllBytes(pubFile.toPath()), StandardCharsets.UTF_8);
+            publicKey = decodeAdbPublicKey(pubText);
         }
-        byte[] pubX509Bytes = Base64.getDecoder().decode(base64PubKey);
-        X509EncodedKeySpec pubSpec = new X509EncodedKeySpec(pubX509Bytes);
-        PublicKey publicKey = kf.generatePublic(pubSpec);
 
-        // ✅正确构造 KeyPair(公钥,私钥)
         return new KeyPair(publicKey, privateKey);
     }
 
     /**
-     * 将KeyPair保存为adbkey(私钥)、adbkey.pub(adb标准公钥格式)
-     * adbkey.pub格式：base64(x509 pubkey) + " adbclient@android\n"
+     * 将KeyPair保存为 adbkey(PKCS#8) 和 adbkey.pub(Android adb 524字节公钥格式)
      */
     public static void saveKeyPairToFile(KeyPair keyPair, File keyStoreDir) throws Exception {
         File privFile = new File(keyStoreDir, FILE_ADBKEY);
-        File pubFile = new File(keyStoreDir, FILE_ADBKEY_PUB);
 
-        // 写入私钥 raw PKCS8
+        // 写入私钥 PKCS8
+        byte[] privBytes = keyPair.getPrivate().getEncoded();
+        if (privBytes == null) {
+            throw new IOException("私钥不支持 PKCS#8 编码");
+        }
         try (FileOutputStream fos = new FileOutputStream(privFile)) {
-            fos.write(keyPair.getPrivate().getEncoded());
+            fos.write(privBytes);
         }
         // 设置私钥权限，类unix系统 0600
         privFile.setReadable(true, true);
         privFile.setWritable(true, true);
         privFile.setExecutable(false);
 
-        // adb标准公钥格式，和adb --key输出完全一致
-        String base64Pub = Base64.getEncoder().withoutPadding().encodeToString(keyPair.getPublic().getEncoded());
-        String pubContent = base64Pub + " adbclient@android\n";
+        savePublicKeyToFile(keyPair, keyStoreDir);
+        logI("RSA-Persist", "密钥持久化完成 priv:" + privFile.getAbsolutePath());
+    }
+
+    /**
+     * 只写 adbkey.pub，内容为 Android adb 标准 524 字节公钥的 Base64 + " adbclient@android"
+     */
+    private static void savePublicKeyToFile(KeyPair keyPair, File keyStoreDir) throws Exception {
+        File pubFile = new File(keyStoreDir, FILE_ADBKEY_PUB);
+        String pubContent = buildAdbPublicKeyLine(keyPair.getPublic()) + "\n";
         try (FileOutputStream fos = new FileOutputStream(pubFile)) {
             fos.write(pubContent.getBytes(StandardCharsets.UTF_8));
         }
-        logI("RSA-Persist", "密钥持久化完成 priv:" + privFile.getAbsolutePath() + " pub:" + pubFile.getAbsolutePath());
+        logD("RSA-Persist", "adbkey.pub已更新: " + pubFile.getAbsolutePath() +
+                " | length=" + pubContent.length());
     }
 
     /**
@@ -492,46 +548,89 @@ public class AdbClient {
                                    authType == AUTH_TYPE_SIGNATURE ? "SIGNATURE" : 
                                    authType == AUTH_TYPE_RSAPUBLICKEY ? "RSAPUBLICKEY" : "UNKNOWN") + ")");
                 if (keyPair == null) {
-                    /** 删除，使用全局的 RSA
-                    logD(tag, "生成新的RSA密钥对...");
-                    long keyGenStart = System.currentTimeMillis();
-                    keyPair = generateAdbKey();
-                    long keyGenTime = System.currentTimeMillis() - keyGenStart;
-                    logI(tag, "RSA密钥对生成完成 | 耗时=" + keyGenTime + "ms | 强度=2048位");
-                    删除，使用全局的*/
-		    keyPair = getGlobalAdbKey();
-                    logD(tag, "使用全局RSA密钥");
+                    keyPair = getGlobalAdbKey();
+                    logD(tag, "使用全局持久化RSA密钥");
                 }
-                // 发送公钥
-                logD(tag, "发送公钥...");
-                byte[] publicKey = encodePublicKey(keyPair.getPublic());
-                sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_RSAPUBLICKEY, 0, publicKey, tag);
-                logD(tag, "公钥已发送 | 大小=" + publicKey.length + " bytes");
-                // 等待响应
-                response = readAdbMessageRaw(in, tag);
-                if (response == null) {
-                    logE(tag, "认证失败：无响应");
-                    try { socket.close(); } catch (Exception ignored) {}
-                    return new AdbConnectionResult(false, "认证无响应", null);
-                }
-                logD(tag, "收到认证响应 | command=0x" + Integer.toHexString(response.command).toUpperCase() +
-                           " | arg0=" + response.arg0);
-                if (response.command == A_AUTH && response.arg0 == AUTH_TYPE_TOKEN) {
-                    logD(tag, "收到认证令牌 | 长度=" + response.dataLength + " bytes");
-                    // 签名令牌
-                    byte[] token = response.payload;
-                    long signStart = System.currentTimeMillis();
-                    byte[] signature = signToken(token, keyPair);
-                    long signTime = System.currentTimeMillis() - signStart;
-                    logD(tag, "发送签名 | 大小=" + signature.length + " bytes | 签名耗时=" + signTime + "ms");
-                    sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_SIGNATURE, 0, signature, tag);
-                    // 读取最终握手结果
-                    response = readAdbMessageRaw(in, tag);
-                    if (response == null) {
-                        logE(tag, "签名后无响应");
+
+                // 标准 ADB 流程：先对 TOKEN 签名；设备不认这个 key 时才会请求公钥。
+                // 直接发送 AUTH RSAPUBLICKEY 会让 adbd 每次都弹“允许 USB 调试”确认框。
+                boolean signatureSent = false;
+                boolean publicKeySent = false;
+
+                while (response != null && response.command == A_AUTH) {
+                    if (response.arg0 == AUTH_TYPE_TOKEN) {
+                        if (!signatureSent) {
+                            logI(tag, "步骤4/6: 收到AUTH TOKEN，先尝试签名认证...");
+                            if (response.payload == null || response.payload.length == 0) {
+                                logE(tag, "AUTH TOKEN 为空");
+                                try { socket.close(); } catch (Exception ignored) {}
+                                return new AdbConnectionResult(false, "AUTH TOKEN 为空", null);
+                            }
+                            long signStart = System.currentTimeMillis();
+                            byte[] signature = signToken(response.payload, keyPair);
+                            long signTime = System.currentTimeMillis() - signStart;
+                            logD(tag, "发送签名 | 大小=" + signature.length + " bytes | 签名耗时=" + signTime + "ms");
+                            sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_SIGNATURE, 0, signature, tag);
+                            signatureSent = true;
+                            // 签名后设备会立即返回 CNXN 或新的 AUTH TOKEN
+                            response = readAdbMessageRaw(in, tag);
+                            if (response == null) {
+                                logE(tag, "签名后无响应");
+                                try { socket.close(); } catch (Exception ignored) {}
+                                return new AdbConnectionResult(false, "签名后无响应", null);
+                            }
+                            logD(tag, "收到签名响应 | command=0x" + Integer.toHexString(response.command).toUpperCase() +
+                                       " | arg0=" + response.arg0);
+                            continue;
+                        }
+
+                        if (!publicKeySent) {
+                            // 走到这里说明设备拒绝了签名，说明这是首次授权 / key 不在 adb_keys 中
+                            logI(tag, "步骤5/6: 签名被拒绝，发送公钥，等待用户在车机上点击“允许”（如界面有“始终允许”请勾选）...");
+                            byte[] publicKey = encodePublicKey(keyPair.getPublic());
+                            sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_RSAPUBLICKEY, 0, publicKey, tag);
+                            logD(tag, "公钥已发送 | 大小=" + publicKey.length + " bytes");
+                            publicKeySent = true;
+                            // 关键：adbd 会等待用户在界面上确认，不能只用 10 秒
+                            response = readAdbMessageRaw(in, tag, AUTH_CONFIRM_TIMEOUT);
+                            if (response == null) {
+                                logE(tag, "等待用户确认超时（" + (AUTH_CONFIRM_TIMEOUT / 1000) + "秒）");
+                                try { socket.close(); } catch (Exception ignored) {}
+                                return new AdbConnectionResult(false, "等待用户确认超时", null);
+                            }
+                            logD(tag, "收到确认响应 | command=0x" + Integer.toHexString(response.command).toUpperCase() +
+                                       " | arg0=" + response.arg0);
+                            continue;
+                        }
+
+                        logE(tag, "已发送公钥后仍收到AUTH TOKEN，可能用户拒绝或公钥无效");
                         try { socket.close(); } catch (Exception ignored) {}
-                        return new AdbConnectionResult(false, "签名后无响应", null);
+                        return new AdbConnectionResult(false, "认证失败：用户拒绝或公钥无效", null);
                     }
+
+                    if (response.arg0 == AUTH_TYPE_RSAPUBLICKEY) {
+                        // 少数 adbd 会直接要求公钥；按设备要求发送并等待确认
+                        if (!publicKeySent) {
+                            logI(tag, "设备请求公钥，发送公钥并等待用户确认...");
+                            byte[] publicKey = encodePublicKey(keyPair.getPublic());
+                            sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_RSAPUBLICKEY, 0, publicKey, tag);
+                            publicKeySent = true;
+                            response = readAdbMessageRaw(in, tag, AUTH_CONFIRM_TIMEOUT);
+                            if (response == null) {
+                                logE(tag, "等待用户确认超时");
+                                try { socket.close(); } catch (Exception ignored) {}
+                                return new AdbConnectionResult(false, "等待用户确认超时", null);
+                            }
+                            continue;
+                        }
+                        logE(tag, "重复收到RSAPUBLICKEY请求，认证失败");
+                        try { socket.close(); } catch (Exception ignored) {}
+                        return new AdbConnectionResult(false, "重复的公钥请求", null);
+                    }
+
+                    logE(tag, "未知AUTH类型: " + response.arg0);
+                    try { socket.close(); } catch (Exception ignored) {}
+                    return new AdbConnectionResult(false, "未知AUTH类型: " + response.arg0, null);
                 }
             }
             // 检查握手是否成功（应该是 CNXN 响应）
@@ -618,7 +717,10 @@ public class AdbClient {
      * 读取原始ADB消息（修复版 - 使用阻塞读取 + 超时重试）
      */
     private static AdbMessage readAdbMessageRaw(DataInputStream in, String tag) throws IOException {
-        int maxWaitTime = 10000;  // 最多等10秒
+        return readAdbMessageRaw(in, tag, 10000);
+    }
+
+    private static AdbMessage readAdbMessageRaw(DataInputStream in, String tag, int maxWaitTime) throws IOException {
         int pollInterval = 200;   // 每200ms检查一次
         int waited = 0;
         
@@ -1112,37 +1214,130 @@ public class AdbClient {
     /**
      * 编码公钥为ADB格式
      */
-    private static byte[] encodePublicKey(PublicKey publicKey) {
-        String tag = "RSA";
+    private static byte[] encodePublicKey(PublicKey publicKey) throws Exception {
+        String keyLine = buildAdbPublicKeyLine(publicKey);
+        byte[] keyBytes = (keyLine + "\0").getBytes(StandardCharsets.UTF_8);
+        logD("RSA", "公钥编码完成 | Base64长度=" + (keyLine.length() - ADB_KEY_COMMENT.length() - 1) +
+                " | 总字节=" + keyBytes.length);
+        return keyBytes;
+    }
+
+    /**
+     * Android adb 标准公钥行：Base64(524字节自定义RSA公钥) + " adbclient@android"
+     */
+    private static String buildAdbPublicKeyLine(PublicKey publicKey) throws Exception {
+        if (!(publicKey instanceof RSAPublicKey)) {
+            throw new InvalidKeySpecException("公钥不是RSA公钥: " + publicKey.getAlgorithm());
+        }
+        RSAPublicKey rsa = (RSAPublicKey) publicKey;
+        byte[] blob = androidPubkeyEncode(rsa.getModulus(), rsa.getPublicExponent());
+        return Base64.getEncoder().encodeToString(blob) + " " + ADB_KEY_COMMENT;
+    }
+
+    /**
+     * 对应 AOSP system/core/libcrypto_utils/android_pubkey.cpp 的 android_pubkey_encode()
+     * 结构：uint32 modulus_size_words, uint32 n0inv, uint8 modulus[256],
+     *       uint8 rr[256], uint32 exponent，均为小端。
+     */
+    private static byte[] androidPubkeyEncode(BigInteger n, BigInteger e) {
+        if (n == null || e == null) {
+            throw new IllegalArgumentException("RSA modulus/exponent 不能为空");
+        }
+        if (n.bitLength() != 2048 || e.bitLength() > 32) {
+            throw new IllegalArgumentException("仅支持2048位RSA密钥: n.bits=" + n.bitLength() +
+                    ", e.bits=" + e.bitLength());
+        }
+
+        byte[] out = new byte[ANDROID_PUBKEY_ENCODED_SIZE];
+        out[0] = (byte) (ANDROID_PUBKEY_MODULUS_SIZE / 4); // modulus_size_words = 64
+
+        BigInteger r32 = BigInteger.ONE.shiftLeft(32);
+        BigInteger n0 = n.mod(r32);
+        BigInteger inv;
         try {
-            X509EncodedKeySpec spec = new X509EncodedKeySpec(publicKey.getEncoded());
-            String base64Key = Base64.getEncoder().withoutPadding()
-                                     .encodeToString(spec.getEncoded());
-            
-            String loginName = "adbclient@android";
-            String keyString = base64Key + "\0" + loginName + "\0";
-            byte[] keyBytes = keyString.getBytes(StandardCharsets.UTF_8);
-            
-            logD(tag, "公钥编码完成 | Base64长度=" + base64Key.length() + 
-                       " | 总字节=" + keyBytes.length);
-            
-            ByteBuffer buf = ByteBuffer.allocate(keyBytes.length)
-                                       .order(ByteOrder.LITTLE_ENDIAN);
-            buf.put(keyBytes);
-            
-            return buf.array();
-        } catch (Exception e) {
-            logE(tag, "编码公钥失败", e);
-            throw new RuntimeException("编码公钥失败", e);
+            inv = n0.modInverse(r32);
+        } catch (ArithmeticException ex) {
+            throw new IllegalArgumentException("RSA modulus 必须为奇数", ex);
+        }
+        long n0inv = r32.subtract(inv).longValue();
+        putIntLE(out, 4, n0inv);
+
+        copyLeFixed(n, out, 8, ANDROID_PUBKEY_MODULUS_SIZE);
+
+        // rr = (2^2048)^2 mod n = 2^4096 mod n
+        BigInteger rr = BigInteger.ONE.shiftLeft(4096).mod(n);
+        copyLeFixed(rr, out, 8 + ANDROID_PUBKEY_MODULUS_SIZE, ANDROID_PUBKEY_MODULUS_SIZE);
+
+        putIntLE(out, 8 + 2 * ANDROID_PUBKEY_MODULUS_SIZE, e.longValue());
+        return out;
+    }
+
+    private static void putIntLE(byte[] out, int offset, long value) {
+        out[offset] = (byte) (value & 0xff);
+        out[offset + 1] = (byte) ((value >>> 8) & 0xff);
+        out[offset + 2] = (byte) ((value >>> 16) & 0xff);
+        out[offset + 3] = (byte) ((value >>> 24) & 0xff);
+    }
+
+    private static void copyLeFixed(BigInteger value, byte[] out, int offset, int len) {
+        byte[] be = value.toByteArray();
+        for (int i = 0; i < len; i++) {
+            int src = be.length - 1 - i;
+            out[offset + i] = (src >= 0) ? be[src] : 0;
         }
     }
-    
+
+    /**
+     * 解析 Android adb 524 字节公钥（用于私钥不支持 CRT 参数时的兜底）
+     */
+    private static PublicKey decodeAdbPublicKey(String keyLine) throws Exception {
+        if (keyLine == null) {
+            throw new InvalidKeySpecException("adbkey.pub 为空");
+        }
+        String[] parts = keyLine.trim().split("[ \t\r\n]+");
+        if (parts.length == 0 || parts[0].isEmpty()) {
+            throw new InvalidKeySpecException("adbkey.pub 内容为空");
+        }
+        byte[] blob = Base64.getDecoder().decode(parts[0]);
+        if (blob.length != ANDROID_PUBKEY_ENCODED_SIZE) {
+            throw new InvalidKeySpecException("不是Android adb公钥格式: " + blob.length +
+                    " bytes (期望 " + ANDROID_PUBKEY_ENCODED_SIZE + " bytes)");
+        }
+        int modulusWords = readIntLE(blob, 0);
+        if (modulusWords != ANDROID_PUBKEY_MODULUS_SIZE / 4) {
+            throw new InvalidKeySpecException("不支持的RSA modulus size words: " + modulusWords);
+        }
+        BigInteger n = readBigIntegerLE(blob, 8, ANDROID_PUBKEY_MODULUS_SIZE);
+        long e = ((long) readIntLE(blob, 8 + 2 * ANDROID_PUBKEY_MODULUS_SIZE)) & 0xffffffffL;
+        return KeyFactory.getInstance("RSA").generatePublic(
+                new RSAPublicKeySpec(n, BigInteger.valueOf(e)));
+    }
+
+    private static int readIntLE(byte[] data, int offset) {
+        return (data[offset] & 0xff)
+                | ((data[offset + 1] & 0xff) << 8)
+                | ((data[offset + 2] & 0xff) << 16)
+                | ((data[offset + 3] & 0xff) << 24);
+    }
+
+    private static BigInteger readBigIntegerLE(byte[] data, int offset, int len) {
+        byte[] be = new byte[len];
+        for (int i = 0; i < len; i++) {
+            be[len - 1 - i] = data[offset + i];
+        }
+        return new BigInteger(1, be);
+    }
+
     /**
      * 对认证令牌签名
      */
     private static byte[] signToken(byte[] token, KeyPair keyPair) {
         String tag = "RSA";
         try {
+            if (token == null || token.length != 20) {
+                throw new IllegalArgumentException("ADB AUTH TOKEN 长度必须为20字节，实际=" +
+                        (token == null ? "null" : token.length));
+            }
             logD(tag, "对令牌签名... | token长度=" + token.length);
             java.security.Signature signature = java.security.Signature.getInstance("SHA1withRSA");
             signature.initSign(keyPair.getPrivate());

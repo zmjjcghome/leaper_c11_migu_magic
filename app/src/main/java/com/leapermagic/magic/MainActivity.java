@@ -57,7 +57,9 @@ public class MainActivity extends AppCompatActivity {
     
     /** ADB 连接实例 */
     //private AdbConnection adbConnection;
-    private AdbClient.AdbConnection adbConnection;
+    private volatile AdbClient.AdbConnection adbConnection;
+    /** 串行化 ADB 连接创建，避免多个线程同时触发“允许调试”弹窗 */
+    private final Object adbConnectionLock = new Object();
     
     private Uri selectedApkUri;
     private String targetPath;
@@ -359,7 +361,9 @@ public class MainActivity extends AppCompatActivity {
         checkPermissions();
         checkAllPermissions();
         setupLogListener();
-        
+
+        // 先初始化持久化密钥，再建立任何 ADB 连接；保证每次启动使用同一份 key
+        initAdbKey();
         initAdbConnection();
     }
     // ==================== 权限管理 ====================
@@ -591,6 +595,43 @@ public class MainActivity extends AppCompatActivity {
     }*/
     
     /**
+     * 初始化持久化 ADB 密钥。必须在任何 AdbClient.connect() 之前调用。
+     */
+    private void initAdbKey() {
+        try {
+            AdbClient.initKeyStore(getFilesDir());
+            appendLog("load adbkeypair success!");
+        } catch (Exception e) {
+            appendLog("load adbkeypair failed! " + e.getMessage());
+        }
+    }
+
+    /**
+     * 获取或创建唯一的 ADB 连接。
+     * 统一在这里完成握手，避免多个线程同时连接导致多次授权弹窗。
+     */
+    private AdbClient.AdbConnection getOrCreateAdbConnection() throws IOException {
+        synchronized (adbConnectionLock) {
+            if (adbdPort <= 0) {
+                throw new IOException("adbd 端口未检测到");
+            }
+            if (adbConnection == null || adbConnection.isClosed()) {
+                appendLog("正在建立 ADB 连接...");
+                AdbClient.AdbConnectionResult result = AdbClient.connect("127.0.0.1", adbdPort);
+                if (!result.success || result.connection == null) {
+                    appendLog("ADB 连接失败: " + result.message);
+                    throw new IOException(result.message != null ? result.message : "ADB 连接失败");
+                }
+                adbConnection = result.connection;
+                appendLog("ADB 连接已建立 ✓ | 端口=" + adbdPort + " | " + result.message);
+            } else {
+                appendLog("复用已有 ADB 连接 | 端口=" + adbdPort);
+            }
+            return adbConnection;
+        }
+    }
+
+    /**
      * 初始化：自动检测 adbd 端口并建立连接
      */
     private void initAdbConnection() {
@@ -622,23 +663,11 @@ public class MainActivity extends AppCompatActivity {
             
                     if (adbdPort > 0) {
                         appendLog("[成功] 找到 adbd 端口: " + adbdPort);
-                        // 放在Application onCreate
-                        File keyDir = getFilesDir(); // app私有目录，不需要外部存储权限
                         try {
-                             AdbClient.loadOrCreatePersistentKeyPair(keyDir);
-                             appendLog("load adbkeypair success!");
+                            AdbClient.AdbConnection conn = getOrCreateAdbConnection();
+                            appendLog("[成功] 已连接到 adbd (端口 " + adbdPort + "):" + conn.getSerial());
                         } catch (Exception e) {
-                             appendLog("load adbkeypair failed!");
-                        }
-                        // 建立持久连接
-                        AdbClient.AdbConnectionResult result = AdbClient.connect("127.0.0.1", adbdPort);
-        
-                        if (result.success) {
-                            adbConnection = result.connection;
-                            appendLog("连接成功: " + result.message);
-                            appendLog("[成功] 已连接到 adbd (端口 " + adbdPort + "):" + result.message);
-                        } else {
-                            appendLog("[失败] 连接 adbd 失败: " + result.message);
+                            appendLog("[失败] 连接 adbd 失败: " + e.getMessage());
                         }
                     } else {
                         appendLog("[失败] 未找到 adbd 监听端口");
@@ -719,26 +748,21 @@ public class MainActivity extends AppCompatActivity {
             
             // ====== 建立单次 ADB 连接，DEX 和 APK 推送复用此连接 ======
             AdbClient.AdbConnection conn = null;
+            boolean keepConnection = false;
             try {
-                // 1. 建立或复用 ADB 连接
-                if (adbConnection == null || adbConnection.isClosed()) {
-                    appendLog("正在建立 ADB 连接...");
-                    AdbClient.AdbConnectionResult result = AdbClient.connect("127.0.0.1", adbdPort);
-                    if (!result.success || result.connection == null) {
-                        uiHandler.post(() -> {
-                            tvStatus.setText("ADB 连接失败: " + result.message);
-                            btnPrepareFiles.setEnabled(true);
-                            Toast.makeText(MainActivity.this, "ADB 连接失败", Toast.LENGTH_LONG).show();
-                        });
-                        appendLog("ADB 连接失败: " + result.message);
-                        return;
-                    }
-                    adbConnection = result.connection;
-                    appendLog("ADB 连接已建立 ✓ | 端口=" + adbdPort + " | 单连接复用模式");
-                } else {
-                    appendLog("复用已有 ADB 连接 | 端口=" + adbdPort + " | 单连接复用模式");
+                // 1. 建立或复用 ADB 连接（统一走 getOrCreateAdbConnection，串行化认证）
+                try {
+                    conn = getOrCreateAdbConnection();
+                } catch (Exception e) {
+                    String msg = e.getMessage();
+                    appendLog("ADB 连接失败: " + msg);
+                    uiHandler.post(() -> {
+                        tvStatus.setText("ADB 连接失败: " + msg);
+                        btnPrepareFiles.setEnabled(true);
+                        Toast.makeText(MainActivity.this, "ADB 连接失败", Toast.LENGTH_LONG).show();
+                    });
+                    return;
                 }
-                conn = adbConnection;
     
                 // 2. 检查 DEX 是否已推送并验证一致性
                 String dexRemotePath = DEX_CANDIDATE_PATHS[0];
@@ -866,6 +890,7 @@ public class MainActivity extends AppCompatActivity {
                 */
                 actualApkPath = apkFilePath;//apkRemotePath;
                 appendLog("APK 推送成功 → " + actualApkPath);
+                keepConnection = true;
     
                 uiHandler.post(() -> {
                     tvStatus.setText("文件推送完成，可执行安装");
@@ -882,14 +907,19 @@ public class MainActivity extends AppCompatActivity {
                     btnPrepareFiles.setEnabled(true);
                 });
             } finally {
-                // 统一关闭连接，释放资源
-                if (conn != null) {
+                // 成功时保留连接供后续安装复用；失败时关闭并允许下次重建
+                if (conn != null && !keepConnection) {
                     try {
                         appendLog("关闭 ADB 连接...");
                         conn.close();
                         appendLog("ADB 连接已关闭");
                     } catch (Exception e) {
                         appendLog("关闭连接异常: " + e.getMessage());
+                    }
+                    synchronized (adbConnectionLock) {
+                        if (adbConnection == conn) {
+                            adbConnection = null;
+                        }
                     }
                 }
             }
@@ -1085,26 +1115,23 @@ public class MainActivity extends AppCompatActivity {
         //checkPort("127.0.0.1", 5555);
         // 然后再尝试连接
         //connectToDevice("127.0.0.1", 5555);
-        if (adbConnection == null || adbConnection.isClosed()) {
-
-            appendLog("正在建立 ADB 连接...");
-            AdbClient.AdbConnectionResult result = AdbClient.connect("127.0.0.1", adbdPort);
-            if (!result.success || result.connection == null) {
-                uiHandler.post(() -> {
-                    tvStatus.setText("ADB 连接失败: " + result.message);
-                    btnPrepareFiles.setEnabled(true);
-                    Toast.makeText(MainActivity.this, "ADB 连接失败", Toast.LENGTH_LONG).show();
-                });
-                appendLog("ADB 连接失败: " + result.message);
-                return "ADB 连接失败";
-            }
-            adbConnection = result.connection;
-            appendLog("ADB 连接已建立 ✓ | 端口=" + adbdPort + " | 单连接复用模式");
-
-
+        AdbClient.AdbConnection conn;
+        try {
+            conn = getOrCreateAdbConnection();
+            appendLog("[ADB] 连接已就绪 | 端口=" + adbdPort);
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            appendLog("ADB 连接失败: " + msg);
+            uiHandler.post(() -> {
+                tvStatus.setText("ADB 连接失败: " + msg);
+                btnPrepareFiles.setEnabled(true);
+                Toast.makeText(MainActivity.this, "ADB 连接失败", Toast.LENGTH_LONG).show();
+            });
+            return "ADB 连接失败";
         }
+
         // 如果 ADB 连接可用，优先使用（shell UID 权限）
-        if (adbConnection != null && adbdPort > 0) {
+        if (conn != null) {
             appendLog("[ADB] 使用 adbd shell 执行 (UID=2000)");
             try {
                 /** old execute
@@ -1120,7 +1147,7 @@ public class MainActivity extends AppCompatActivity {
                 */
                 //=====new shell execute =======
                 AdbClient.ShellResult result = 
-                        AdbClient.executeShell(adbConnection, cmd);
+                        AdbClient.executeShell(conn, cmd);
                 appendLog("执行结果:\n" + result.toString());
     
                 appendLog("[ADB] 退出码: " + result.exitCode);
@@ -1129,7 +1156,7 @@ public class MainActivity extends AppCompatActivity {
 
                     //File targetFile = new File(apkPath);
                     
-                    if (AdbClient.executeShell(adbConnection, 
+                    if (AdbClient.executeShell(conn,
                     "rm -f " + AdbClient.escapeShellArg(apkPath)).isSuccess()) {
                         appendLog("[ADB] 成功删除temp apk文件:"+apkPath);
                     } else {
@@ -1188,11 +1215,12 @@ public class MainActivity extends AppCompatActivity {
      * 清理资源
      */
     private void closeAdbConnection() {
-        if (adbConnection != null) {
+        AdbClient.AdbConnection conn = adbConnection;
+        adbConnection = null;
+        if (conn != null) {
             try {
-                adbConnection.close();
+                conn.close();
             } catch (Exception ignored) {}
-            adbConnection = null;
         }
     }
 
