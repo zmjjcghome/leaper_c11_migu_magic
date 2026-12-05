@@ -22,8 +22,8 @@ android {
         applicationId "com.leapermagic.magic"
         minSdk 28
         targetSdk 34
-        versionCode 3
-        versionName "2.1"
+        versionCode 4
+        versionName "2.2"
     }
 
     // 新增下面这段资源打包规则
@@ -53,6 +53,13 @@ android {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
     }
+
+    sourceSets {
+        main {
+            // 由 app/installer-helper 在构建时生成的自研安装器 dex（不再使用第三方 classes.dex）
+            assets.srcDir(layout.buildDirectory.dir("generated/shellInstaller/assets").get().asFile)
+        }
+    }
 }
 
 dependencies {
@@ -64,4 +71,92 @@ dependencies {
     implementation 'org.bouncycastle:bcprov-jdk15on:1.70'
     //implementation 'com.github.vidstige:jadb:v1.3.0'
 
+}
+
+// ==================== 自研安装器 dex ====================
+// 将 app/installer-helper 下的 ShellInstaller 编译成独立的 installer.dex，
+// 由 adb shell 通过 app_process 加载，替代原来 2MB 的第三方 assets/classes.dex。
+configurations {
+    installerDexTool
+}
+
+dependencies {
+    installerDexTool 'com.android.tools:r8:8.2.42'
+}
+
+def installerHelperSrc = file('installer-helper/src')
+def shellInstallerClassesDir = layout.buildDirectory.dir('intermediates/shellInstaller/classes')
+def shellInstallerJarDir = layout.buildDirectory.dir('intermediates/shellInstaller')
+def shellInstallerJarFile = layout.buildDirectory.file('intermediates/shellInstaller/shell-installer.jar')
+def shellInstallerDexDir = layout.buildDirectory.dir('intermediates/shellInstaller/dex')
+def shellInstallerAssetsDir = layout.buildDirectory.dir('generated/shellInstaller/assets')
+
+// 编译 ShellInstaller 时使用的 android.jar（与 compileSdk 保持一致）
+def resolveAndroidJar = {
+    def jar = android.bootClasspath.find { File file -> file.name == 'android.jar' }
+    if (jar == null) {
+        def version = android.compileSdkVersion
+        def platformDir = version.startsWith('android-') ? version : "android-${version}"
+        jar = new File(android.sdkDirectory, "platforms/${platformDir}/android.jar")
+    }
+    if (jar == null || !jar.isFile()) {
+        throw new GradleException('找不到编译用 android.jar，请确认 Android SDK 已正确安装')
+    }
+    return jar
+}
+
+def compileShellInstaller = tasks.register('compileShellInstaller', org.gradle.api.tasks.compile.JavaCompile) {
+    source = fileTree(installerHelperSrc) { include '**/*.java' }
+    classpath = files(resolveAndroidJar())
+    destinationDirectory.set(shellInstallerClassesDir)
+    sourceCompatibility = '1.8'
+    targetCompatibility = '1.8'
+    options.encoding = 'UTF-8'
+    // JDK 9+ 使用 -source/-target 8 时的 obsolete 警告，抑制掉
+    options.compilerArgs += ['-Xlint:-options']
+}
+
+def shellInstallerJar = tasks.register('shellInstallerJar', org.gradle.jvm.tasks.Jar) {
+    dependsOn compileShellInstaller
+    destinationDirectory.set(shellInstallerJarDir)
+    archiveFileName.set('shell-installer.jar')
+    from(shellInstallerClassesDir.get().asFile)
+    include '**/*.class'
+}
+
+def shellInstallerDex = tasks.register('shellInstallerDex', JavaExec) {
+    dependsOn shellInstallerJar
+    classpath = configurations.installerDexTool
+    mainClass.set('com.android.tools.r8.D8')
+    def androidJar = resolveAndroidJar()
+    inputs.file(shellInstallerJarFile.get().asFile)
+    inputs.file(androidJar)
+    outputs.dir(shellInstallerDexDir.get().asFile)
+    doFirst {
+        File outDir = shellInstallerDexDir.get().asFile
+        delete(outDir)
+        outDir.mkdirs()
+        args = [
+                '--min-api', '28',
+                '--lib', androidJar.absolutePath,
+                '--output', outDir.absolutePath,
+                shellInstallerJarFile.get().asFile.absolutePath
+        ]
+    }
+}
+
+def prepareShellInstallerAsset = tasks.register('prepareShellInstallerAsset', Copy) {
+    dependsOn shellInstallerDex
+    from(shellInstallerDexDir.get().asFile) {
+        include 'classes.dex'
+        rename 'classes.dex', 'installer.dex'
+    }
+    into(shellInstallerAssetsDir.get().asFile)
+}
+
+// 让所有资产合并任务先执行 installer.dex 生成
+tasks.configureEach { task ->
+    if (task.name.startsWith('merge') && task.name.endsWith('Assets')) {
+        task.dependsOn prepareShellInstallerAsset
+    }
 }

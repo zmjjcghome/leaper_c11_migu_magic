@@ -44,14 +44,13 @@ public class MainActivity extends AppCompatActivity {
     private static final String DEFAULT_PATH =
             "/storage/self/primary/Android/data/com.leapmotor.appcenter/files/download/com.migu.car.music.apk";
 
-    // ====== Shell 绕过安装常量 ======
-    private static final String[] DEX_CANDIDATE_PATHS = {
-            "/data/local/tmp/Api64Installer.dex"
-    };
-    private static final String[] APK_CANDIDATE_PATHS = {
-            "/data/local/tmp/install_target.apk"
-    };
-    private static final String INSTALLER_CLASS = "com.lipu.install.Api64Installer";
+    // ====== Shell 安装常量 ======
+    /** 构建时由 installer-helper 生成的自研安装器 dex（不含第三方代码）。 */
+    private static final String INSTALLER_DEX_ASSET = "installer.dex";
+    /** 推送到设备上的安装器 dex 路径。 */
+    private static final String INSTALLER_DEX_REMOTE = "/data/local/tmp/ShellInstaller.dex";
+    /** 自研安装器入口类（由 app_process 启动）。 */
+    private static final String INSTALLER_CLASS = "com.leapermagic.magic.install.ShellInstaller";
     /** 当前的 adbd 端口，-1 表示未连接 */
     private int adbdPort = -1;
     
@@ -764,92 +763,62 @@ public class MainActivity extends AppCompatActivity {
                     return;
                 }
     
-                // 2. 检查 DEX 是否已推送并验证一致性
-                String dexRemotePath = DEX_CANDIDATE_PATHS[0];
-                appendLog("========== 检查 DEX 文件状态 ==========");
-                
-                // 先获取本地 DEX 大小（从 assets 读取）
-                long localDexSize = 0;
-                try (InputStream dexCheckStream = getAssets().open("classes.dex")) {
+                // 2. 检查并推送安装器 DEX（失败不阻塞方案 A，只影响方案 B）
+                String dexRemotePath = INSTALLER_DEX_REMOTE;
+                appendLog("========== 检查安装器 DEX 状态 ==========");
+                boolean dexReady = false;
+
+                long localDexSize = -1;
+                try (InputStream dexCheckStream = getAssets().open(INSTALLER_DEX_ASSET)) {
+                    localDexSize = 0;
                     byte[] buffer = new byte[8192];
                     int read;
                     while ((read = dexCheckStream.read(buffer)) != -1) {
                         localDexSize += read;
                     }
-                    appendLog("本地 DEX 文件大小: " + localDexSize + " bytes");
+                    appendLog("本地安装器 DEX 大小: " + localDexSize + " bytes");
                 } catch (IOException e) {
-                    appendLog("读取本地 DEX 失败: " + e.getMessage());
-                    uiHandler.post(() -> {
-                        tvStatus.setText("读取 DEX 文件失败");
-                        btnPrepareFiles.setEnabled(true);
-                    });
-                    return;
+                    appendLog("读取本地安装器 DEX 失败: " + e.getMessage());
                 }
-    
-                // 检查设备上的 DEX 文件是否存在及大小
-                AdbClient.ShellResult statResult = AdbClient.executeShell(conn, 
-                        "stat -c %s " + AdbClient.escapeShellArg(dexRemotePath));
-                
-                boolean dexExists = false;
-                long remoteDexSize = 0;
-                if (statResult.isSuccess()) {
-                    try {
-                        remoteDexSize = Long.parseLong(statResult.stdout.trim());
-                        dexExists = (remoteDexSize > 0);
-                        appendLog("设备 DEX 文件大小: " + remoteDexSize + " bytes");
-                    } catch (NumberFormatException ignored) {
-                        appendLog("无法解析 DEX 文件大小，将重新推送");
-                    }
-                } else {
-                    appendLog("设备上 DEX 文件不存在或 stat 命令失败");
-                }
-    
-                // 验证一致性：大小匹配则跳过推送
-                if (dexExists && remoteDexSize == localDexSize) {
-                    appendLog("DEX 文件已存在且大小一致 (" + localDexSize + " bytes)，跳过推送");
-                    actualDexPath = dexRemotePath;
-                } else {
-                    appendLog("DEX 文件不存在或大小不一致 (本地=" + localDexSize + " 设备=" + remoteDexSize + ")，开始推送...");
-                    
-                    // 将 DEX 从 assets 保存到临时文件
-                    String dexTempPath = saveDexToTempFile();
-                    if (dexTempPath == null) {
-                        uiHandler.post(() -> {
-                            tvStatus.setText("DEX 临时文件保存失败");
-                            btnPrepareFiles.setEnabled(true);
-                        });
-                        return;
-                    }
-                    
-                    AdbClient.ShellResult cpResult = AdbClient.executeShell(conn, 
-                            "cp -f " + dexTempPath + " " + dexRemotePath);
 
-                    if (!cpResult.isSuccess()) {
-                    
-                        // 使用 AdbClient 新的文件路径推送方法（流式读取，不一次性加载到内存）
-                        appendLog("调用 AdbClient.pushFile(conn, dexTempPath, " + dexRemotePath + ")...");
-                        AdbClient.ShellResult dexPushResult = AdbClient.pushFile(conn, dexTempPath, dexRemotePath);
-                        
-                        if (!dexPushResult.isSuccess()) {
-                            appendLog("DEX 推送失败: " + dexPushResult.stderr);
-                            uiHandler.post(() -> {
-                                tvStatus.setText("DEX 推送失败，查看日志");
-                                btnPrepareFiles.setEnabled(true);
-                            });
-                            return;
+                if (localDexSize > 0) {
+                    long remoteDexSize = checkFileOnDevice(conn, dexRemotePath);
+                    if (remoteDexSize == localDexSize) {
+                        appendLog("安装器 DEX 已存在且大小一致，跳过推送");
+                        dexReady = true;
+                    } else {
+                        appendLog("安装器 DEX 需要推送 (本地=" + localDexSize
+                                + " 设备=" + remoteDexSize + ")");
+                        String dexTempPath = saveDexToTempFile();
+                        if (dexTempPath != null) {
+                            AdbClient.ShellResult cpResult = AdbClient.executeShell(conn,
+                                    "cp -f " + AdbClient.escapeShellArg(dexTempPath) + " "
+                                            + AdbClient.escapeShellArg(dexRemotePath));
+                            if (cpResult.isSuccess()) {
+                                dexReady = true;
+                            } else {
+                                appendLog("cp 推送失败，改用 AdbClient.pushFile...");
+                                AdbClient.ShellResult dexPushResult =
+                                        AdbClient.pushFile(conn, dexTempPath, dexRemotePath);
+                                dexReady = dexPushResult.isSuccess();
+                                if (!dexReady) {
+                                    appendLog("DEX 推送失败: " + dexPushResult.stderr);
+                                }
+                            }
+                            new File(dexTempPath).delete();
                         }
                     }
-                    
-                    actualDexPath = dexRemotePath;
-                    appendLog("DEX 推送成功 → " + actualDexPath);
-                    
-                    // 清理临时文件
-                    new File(dexTempPath).delete();
+                }
+
+                actualDexPath = dexReady ? dexRemotePath : null;
+                if (dexReady) {
+                    appendLog("安装器 DEX 就绪 → " + dexRemotePath);
+                } else {
+                    appendLog("⚠️ 安装器 DEX 未就绪：将仅使用 pm install 安装");
                 }
     
-                // 3. 推送 APK（复用同一连接）
-                String apkRemotePath = APK_CANDIDATE_PATHS[0];
-                appendLog("========== 推送 APK 文件 ==========");
+                // 3. 确定 APK 文件路径（无需推送：adb shell 可以读取 /storage/emulated/0/Download）
+                appendLog("========== 确定 APK 文件路径 ==========");
                 
                 // 获取 APK 实际文件路径
                 String apkFilePath = getActualApkFilePath();
@@ -889,7 +858,7 @@ public class MainActivity extends AppCompatActivity {
                 }
                 */
                 actualApkPath = apkFilePath;//apkRemotePath;
-                appendLog("APK 推送成功 → " + actualApkPath);
+                appendLog("APK 路径已确定 → " + actualApkPath);
                 keepConnection = true;
     
                 uiHandler.post(() -> {
@@ -976,12 +945,12 @@ public class MainActivity extends AppCompatActivity {
                 externalDir.mkdirs();
             }
             
-            String tempName = "dex_temp.dex";
+            String tempName = "installer_temp.dex";
             File tempFile = new File("/storage/emulated/0/Download/", tempName);
             
-            InputStream dexStream = getAssets().open("classes.dex");
+            InputStream dexStream = getAssets().open(INSTALLER_DEX_ASSET);
             if (dexStream == null) {
-                appendLog("assets/classes.dex 不存在");
+                appendLog("assets/" + INSTALLER_DEX_ASSET + " 不存在");
                 return null;
             }
             
@@ -1077,13 +1046,13 @@ public class MainActivity extends AppCompatActivity {
     // 按钮2：执行安装
     // ============================================================
     private void executeInstall() {
-        if (actualDexPath == null || actualApkPath == null) {
+        if (actualApkPath == null) {
             Toast.makeText(this, "请先准备文件", Toast.LENGTH_SHORT).show();
             return;
         }
 
         btnExecuteInstall.setEnabled(false);
-        tvStatus.setText("正在执行绕过安装...");
+        tvStatus.setText("正在执行安装（pm 优先）...");
         appendLog("========== 开始执行安装 ==========");
         appendLog("DEX: " + actualDexPath);
         appendLog("APK: " + actualApkPath);
@@ -1100,17 +1069,20 @@ public class MainActivity extends AppCompatActivity {
     }
 
     /**
-     * 执行：
-     * export CLASSPATH=<dexPath>
-     * app_process /system/framework com.lipu.install.Api64Installer <apkPath>
-     *//**
-     * 修改后的 executeShellInstall — 通过 ADB 以 shell UID 执行
+     * 通过 ADB 以 shell UID 执行安装，按优先级依次尝试：
+     * <pre>
+     * A. pm install -r -t --install-reason 64 &lt;apk&gt;  (Android 10+)
+     * B. pm install -r -t &lt;apk&gt;                      (不支持 --install-reason 的版本)
+     * C. export CLASSPATH=&lt;installer.dex&gt; &amp;&amp; app_process ... ShellInstaller &lt;apk&gt;
+     * </pre>
      */
     private String executeShellInstall(String dexPath, String apkPath) {
         StringBuilder output = new StringBuilder();
     
-        String cmd = "export CLASSPATH=" + dexPath + " && " +
-                     "app_process /system/framework " + INSTALLER_CLASS + " " + apkPath;
+        String cmd = dexPath == null ? "" :
+                "export CLASSPATH=" + AdbClient.escapeShellArg(dexPath) + " && " +
+                        "app_process /system/framework " + INSTALLER_CLASS + " " +
+                        AdbClient.escapeShellArg(apkPath);
 
         //checkPort("127.0.0.1", 5555);
         // 然后再尝试连接
@@ -1133,6 +1105,34 @@ public class MainActivity extends AppCompatActivity {
         // 如果 ADB 连接可用，优先使用（shell UID 权限）
         if (conn != null) {
             appendLog("[ADB] 使用 adbd shell 执行 (UID=2000)");
+
+            // ===== 方案 A：纯 shell pm install（Android 10+ 支持 --install-reason） =====
+            String apkArg = AdbClient.escapeShellArg(apkPath);
+            String[] pmCommands = {
+                    "pm install -r -t --install-reason 64 " + apkArg,
+                    "pm install -r -t " + apkArg
+            };
+            for (String pmCommand : pmCommands) {
+                appendLog("[A] $ " + pmCommand);
+                try {
+                    AdbClient.ShellResult pmResult = AdbClient.executeShell(conn, pmCommand);
+                    appendLog("[A] 输出:\n" + pmResult.toString());
+                    if (isPmInstallSuccess(pmResult)) {
+                        appendLog("[A] pm install 成功，无需 app_process");
+                        deleteTempApk(conn, apkPath);
+                        return buildInstallSummary("pm install", pmResult);
+                    }
+                    appendLog("[A] 未成功 (exitCode=" + pmResult.exitCode + ")，尝试下一条命令");
+                } catch (Exception e) {
+                    appendLog("[A] 执行异常: " + e.getMessage());
+                }
+            }
+            if (dexPath == null) {
+                appendLog("[A] pm install 未成功，且安装器 DEX 未就绪，无法执行 app_process");
+                return "pm install 未成功，且安装器 DEX 未就绪";
+            }
+            appendLog("[A] pm install 均未成功，改用自研 ShellInstaller.dex");
+
             try {
                 /** old execute
                 AdbConnection.ShellResult result = adbConnection.shell(cmd);
@@ -1151,8 +1151,11 @@ public class MainActivity extends AppCompatActivity {
                 appendLog("执行结果:\n" + result.toString());
     
                 appendLog("[ADB] 退出码: " + result.exitCode);
-                if (result.isSuccess()) {
-                    appendLog("[ADB] 安装命令执行成功");
+                boolean shellInstallerOk = result.stdout != null
+                        && result.stdout.contains("API64_INSTALL_SUCCESS");
+                if (shellInstallerOk) {
+                    appendLog("[B] ShellInstaller 安装成功");
+                    output.append(result.toString());
 
                     //File targetFile = new File(apkPath);
                     
@@ -1164,7 +1167,8 @@ public class MainActivity extends AppCompatActivity {
                     }
                     
                 } else {
-                    appendLog("[ADB] 安装命令执行失败");
+                    appendLog("[B] ShellInstaller 安装失败");
+                    output.append(result.toString());
                 }
     
                 String finalResult = output.toString().trim();
@@ -1178,6 +1182,10 @@ public class MainActivity extends AppCompatActivity {
             }
         }
     
+        if (cmd.isEmpty()) {
+            return "安装器不可用（DEX 未就绪，pm install 也未成功）";
+        }
+
         // 回退：普通 sh -c 方式
         appendLog("[SH] 使用普通 sh 执行 (App UID)");
         try {
@@ -1211,6 +1219,41 @@ public class MainActivity extends AppCompatActivity {
         return result;
     }
     
+    /** pm install 成功判定：输出包含 Success 且不包含 Failure。 */
+    private static boolean isPmInstallSuccess(AdbClient.ShellResult result) {
+        if (result == null || result.exitCode != 0) {
+            return false;
+        }
+        String combined = (result.stdout == null ? "" : result.stdout) + "\n"
+                + (result.stderr == null ? "" : result.stderr);
+        return combined.contains("Success") && !combined.contains("Failure");
+    }
+
+    /** 安装成功后清理下载目录中的临时 APK。 */
+    private void deleteTempApk(AdbClient.AdbConnection conn, String apkPath) {
+        try {
+            if (AdbClient.executeShell(conn,
+                    "rm -f " + AdbClient.escapeShellArg(apkPath)).isSuccess()) {
+                appendLog("[ADB] 成功删除 temp apk 文件: " + apkPath);
+            } else {
+                appendLog("[ADB] 无法删除 temp apk 文件: " + apkPath);
+            }
+        } catch (Exception e) {
+            appendLog("[ADB] 删除 temp apk 异常: " + e.getMessage());
+        }
+    }
+
+    private static String buildInstallSummary(String way, AdbClient.ShellResult result) {
+        String stdout = result.stdout == null ? "" : result.stdout.trim();
+        if (stdout.isEmpty()) {
+            return way + ": Success (no output)";
+        }
+        if (stdout.length() > 300) {
+            stdout = stdout.substring(0, 300) + "...";
+        }
+        return way + ": " + stdout;
+    }
+
     /**
      * 清理资源
      */
