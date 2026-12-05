@@ -154,9 +154,11 @@ def prepareShellInstallerAsset = tasks.register('prepareShellInstallerAsset', Co
     into(shellInstallerAssetsDir.get().asFile)
 }
 
-// 让所有资产合并任务先执行 installer.dex 生成
+// 让所有会读取 assets 源目录的任务（merge*Assets、lint 相关）先执行 installer.dex 生成
 tasks.configureEach { task ->
-    if (task.name.startsWith('merge') && task.name.endsWith('Assets')) {
+    String taskName = task.name
+    if ((taskName.startsWith('merge') && taskName.endsWith('Assets'))
+            || taskName.toLowerCase().contains('lint')) {
         task.dependsOn prepareShellInstallerAsset
     }
 }
