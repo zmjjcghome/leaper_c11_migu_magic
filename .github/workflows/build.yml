@@ -5,11 +5,26 @@ on:
     branches: [ main, master ]
     paths:
       - 'app/**'
+      # 构建脚本本身变化也要触发，否则只改 workflow 不会重新出包
+      - '.github/workflows/build.yml'
+      - 'build.gradle'
+      - 'settings.gradle'
+      - 'gradle.properties'
+      - 'gradle/**'
   workflow_dispatch:            # 允许手动触发
+
+permissions:
+  contents: read
+
+# 同一分支连续 push 时取消旧构建，避免并发使用同一份 release.jks
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: Checkout code
@@ -21,40 +36,82 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      # 仓库只提交了 gradle/wrapper/gradle-wrapper.properties（没有 gradlew 和
+      # gradle-wrapper.jar），所以让 action 明确下载 Gradle 8.7 并加入 PATH，
+      # 再用它生成 wrapper，不再依赖 runner 预装的 Gradle 版本。
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 8.7
+
       - name: Generate Gradle Wrapper
         run: gradle wrapper --gradle-version 8.7
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
-        
-      - name: Decode Keystore
+
+      - name: Decode and verify Keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: echo "$KEYSTORE_BASE64" | base64 --decode > app/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::secrets.KEYSTORE_BASE64 未配置，无法签名 release APK"
+            exit 1
+          fi
+          mkdir -p app
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > app/release.jks
+          chmod 600 app/release.jks
+          ls -l app/release.jks
+          # 提前用 keytool 校验库密码和别名，签名问题不必等到构建最后才暴露
+          keytool -list -keystore app/release.jks -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null
+          echo "release.jks OK (alias=$KEY_ALIAS)"
 
       - name: Build Release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleRelease
-      
+        run: ./gradlew assembleRelease --no-daemon --stacktrace --console=plain
+
+      - name: Verify signed APK
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          ls -l "$APK"
+          sha256sum "$APK"
+          # 用 apksigner 确认 APK 确实由 release keystore 签名，并打印证书信息
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK"
+
       - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: apk-release.apk
           path: app/build/outputs/apk/release/app-release.apk
-      
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ProGuard mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: mapping-release.txt
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Upload firmware to wormhole.app
+        # 上传失败不应让已经构建好的 APK 被判为失败
+        continue-on-error: true
         run: |
           ls -l
 
           cargo install --git https://github.com/trumank/wormhole-cli.git
           wormhole-cli upload app/build/outputs/apk/release/app-release.apk 2>&1 | tee wormhole.app.log
-          echo "::warning file=wormhole.app::$(cat wormhole.app.log | grep https://wormhole.app)"
+          echo "::warning file=wormhole.app::$(grep -o 'https://wormhole.app[^ ]*' wormhole.app.log | head -1 || echo 'no-share-link')"
           
 #      - name: Build Debug APK
 #        run: ./gradlew assembleDebug
