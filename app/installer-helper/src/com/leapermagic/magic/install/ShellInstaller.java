@@ -82,7 +82,9 @@ public final class ShellInstaller {
 
             PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
                     PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            setInstallReason(params, INSTALL_REASON_VENDOR_BYPASS);
+            // installReason 字段只在 Android 10+ 的 SessionParams 中存在；
+            // Android 9 及更早版本没有该字段，忽略即可，不能因此让安装失败。
+            boolean installReasonSupported = setInstallReason(params, INSTALL_REASON_VENDOR_BYPASS);
             if (!probe) {
                 params.setSize(apk.length());
                 if (args.length == 2) {
@@ -95,11 +97,16 @@ public final class ShellInstaller {
             sSessionId = sessionId;
             out("SESSION_ID=" + sessionId);
 
-            if (!sessionKeepsInstallReason(installer, sessionId)) {
-                throw new IllegalStateException(
-                        "Session did not retain installReason=" + INSTALL_REASON_VENDOR_BYPASS);
+            if (installReasonSupported) {
+                // 部分 ROM 会丢弃 installReason，这里只作为提示，不能中断安装
+                if (sessionKeepsInstallReason(installer, sessionId)) {
+                    out("INSTALL_REASON=" + INSTALL_REASON_VENDOR_BYPASS + " VERIFIED");
+                } else {
+                    out("INSTALL_REASON_NOT_RETAINED (continue)");
+                }
+            } else {
+                out("INSTALL_REASON_UNSUPPORTED (ignored)");
             }
-            out("INSTALL_REASON=" + INSTALL_REASON_VENDOR_BYPASS + " VERIFIED");
 
             if (probe) {
                 abandonSession(installer, sessionId);
@@ -183,6 +190,7 @@ public final class ShellInstaller {
 
         sSessionId = -1;
         out("API64_INSTALL_SUCCESS");
+        out("INSTALL_OK");
         System.exit(0);
     }
 
@@ -229,12 +237,17 @@ public final class ShellInstaller {
     }
 
 
-    private static void setInstallReason(PackageInstaller.SessionParams params, int reason)
-            throws Exception {
-        Method method = PackageInstaller.SessionParams.class
-                .getDeclaredMethod("setInstallReason", int.class);
-        method.setAccessible(true);
-        method.invoke(params, Integer.valueOf(reason));
+    private static boolean setInstallReason(PackageInstaller.SessionParams params, int reason) {
+        try {
+            Method method = PackageInstaller.SessionParams.class
+                    .getDeclaredMethod("setInstallReason", int.class);
+            method.setAccessible(true);
+            method.invoke(params, Integer.valueOf(reason));
+            return true;
+        } catch (Throwable t) {
+            // Android 9 及以下没有 installReason 字段，属于正常情况
+            return false;
+        }
     }
 
     private static void addReplaceExistingFlag(PackageInstaller.SessionParams params)
@@ -244,20 +257,24 @@ public final class ShellInstaller {
         field.setInt(params, field.getInt(params) | INSTALL_FLAG_REPLACE_EXISTING);
     }
 
-    private static boolean sessionKeepsInstallReason(PackageInstaller installer, int sessionId)
-            throws Exception {
-        Method getSessionInfo = PackageInstaller.class
-                .getDeclaredMethod("getSessionInfo", int.class);
-        getSessionInfo.setAccessible(true);
-        Object info = getSessionInfo.invoke(installer, Integer.valueOf(sessionId));
-        if (info == null) {
+    private static boolean sessionKeepsInstallReason(PackageInstaller installer, int sessionId) {
+        try {
+            Method getSessionInfo = PackageInstaller.class
+                    .getDeclaredMethod("getSessionInfo", int.class);
+            getSessionInfo.setAccessible(true);
+            Object info = getSessionInfo.invoke(installer, Integer.valueOf(sessionId));
+            if (info == null) {
+                return false;
+            }
+            Method getInstallReason = info.getClass().getDeclaredMethod("getInstallReason");
+            getInstallReason.setAccessible(true);
+            Object reason = getInstallReason.invoke(info);
+            return reason instanceof Integer
+                    && ((Integer) reason).intValue() == INSTALL_REASON_VENDOR_BYPASS;
+        } catch (Throwable t) {
+            // 老系统可能没有 SessionInfo#getInstallReason，当作“未保留”即可
             return false;
         }
-        Method getInstallReason = info.getClass().getDeclaredMethod("getInstallReason");
-        getInstallReason.setAccessible(true);
-        Object reason = getInstallReason.invoke(info);
-        return reason instanceof Integer
-                && ((Integer) reason).intValue() == INSTALL_REASON_VENDOR_BYPASS;
     }
 
     private static void abandonSession(PackageInstaller installer, int sessionId)
@@ -268,7 +285,9 @@ public final class ShellInstaller {
     }
 
     private static void fail(Throwable t) {
+        out("INSTALL_FAILED: " + t.getClass().getSimpleName() + ": " + t.getMessage());
         t.printStackTrace(System.err);
+        System.err.flush();
         PackageInstaller installer = sInstaller;
         int sessionId = sSessionId;
         if (installer != null && sessionId >= 0) {

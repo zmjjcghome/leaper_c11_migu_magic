@@ -622,6 +622,9 @@ public class MainActivity extends AppCompatActivity {
                     throw new IOException(result.message != null ? result.message : "ADB 连接失败");
                 }
                 adbConnection = result.connection;
+                if (result.connection.wasAuthorizedWithUserPrompt()) {
+                    appendLog("本机 ADB 公钥已提交给车机（下次连接可直接使用签名认证）");
+                }
                 appendLog("ADB 连接已建立 ✓ | 端口=" + adbdPort + " | " + result.message);
             } else {
                 appendLog("复用已有 ADB 连接 | 端口=" + adbdPort);
@@ -1106,12 +1109,17 @@ public class MainActivity extends AppCompatActivity {
         if (conn != null) {
             appendLog("[ADB] 使用 adbd shell 执行 (UID=2000)");
 
-            // ===== 方案 A：纯 shell pm install（Android 10+ 支持 --install-reason） =====
+            // ===== 方案 A：纯 shell pm install =====
+            // --install-reason 只在 Android 10+ 的 pm 里存在，先探测 SDK，避免在 Android 9 上白跑一次注定失败的安装
             String apkArg = AdbClient.escapeShellArg(apkPath);
-            String[] pmCommands = {
-                    "pm install -r -t --install-reason 64 " + apkArg,
-                    "pm install -r -t " + apkArg
-            };
+            List<String> pmCommands = new ArrayList<>();
+            int deviceSdk = getDeviceSdkInt(conn);
+            if (deviceSdk < 0 || deviceSdk >= 29) {
+                pmCommands.add("pm install -r -t --install-reason 64 " + apkArg);
+            } else {
+                appendLog("[A] 设备 SDK=" + deviceSdk + "，跳过不支持的 --install-reason");
+            }
+            pmCommands.add("pm install -r -t " + apkArg);
             for (String pmCommand : pmCommands) {
                 appendLog("[A] $ " + pmCommand);
                 try {
@@ -1151,11 +1159,15 @@ public class MainActivity extends AppCompatActivity {
                 appendLog("执行结果:\n" + result.toString());
     
                 appendLog("[ADB] 退出码: " + result.exitCode);
-                boolean shellInstallerOk = result.stdout != null
-                        && result.stdout.contains("API64_INSTALL_SUCCESS");
+                String shellStdout = result.stdout == null ? "" : result.stdout;
+                // ShellInstaller 成功标记：API64_INSTALL_SUCCESS / INSTALL_OK / INSTALL_STATUS=0
+                boolean shellInstallerOk = result.exitCode == 0
+                        && (shellStdout.contains("API64_INSTALL_SUCCESS")
+                            || shellStdout.contains("INSTALL_OK")
+                            || shellStdout.contains("INSTALL_STATUS=0"));
                 if (shellInstallerOk) {
                     appendLog("[B] ShellInstaller 安装成功");
-                    output.append(result.toString());
+                    output.append(buildInstallSummary("ShellInstaller", result));
 
                     //File targetFile = new File(apkPath);
                     
@@ -1167,12 +1179,12 @@ public class MainActivity extends AppCompatActivity {
                     }
                     
                 } else {
-                    appendLog("[B] ShellInstaller 安装失败");
+                    appendLog("[B] ShellInstaller 安装失败（退出码=" + result.exitCode + "）");
                     output.append(result.toString());
                 }
     
                 String finalResult = output.toString().trim();
-                if (finalResult.isEmpty()) finalResult = "Success (no output)";
+                if (finalResult.isEmpty()) finalResult = "安装失败（无输出）";
                 return finalResult;
     
             } catch (Exception e) {
@@ -1219,14 +1231,33 @@ public class MainActivity extends AppCompatActivity {
         return result;
     }
     
-    /** pm install 成功判定：输出包含 Success 且不包含 Failure。 */
+    /** 读取设备 SDK 版本（读取失败返回 -1）。 */
+    private int getDeviceSdkInt(AdbClient.AdbConnection conn) {
+        try {
+            AdbClient.ShellResult result = AdbClient.executeShell(conn, "getprop ro.build.version.sdk");
+            if (result.isSuccess()) {
+                String value = result.stdout == null ? "" : result.stdout.trim();
+                if (!value.isEmpty()) {
+                    return Integer.parseInt(value);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return -1;
+    }
+
+    /** pm install 成功判定：退出码为0、包含 Success，且没有异常/失败字样。 */
     private static boolean isPmInstallSuccess(AdbClient.ShellResult result) {
         if (result == null || result.exitCode != 0) {
             return false;
         }
         String combined = (result.stdout == null ? "" : result.stdout) + "\n"
                 + (result.stderr == null ? "" : result.stderr);
-        return combined.contains("Success") && !combined.contains("Failure");
+        if (combined.contains("Exception occurred") || combined.contains("Failure")
+                || combined.contains("INSTALL_FAILED") || combined.contains("Error:")) {
+            return false;
+        }
+        return combined.contains("Success");
     }
 
     /** 安装成功后清理下载目录中的临时 APK。 */

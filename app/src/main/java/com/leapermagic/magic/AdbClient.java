@@ -39,6 +39,13 @@ public class AdbClient {
     private static final int READ_TIMEOUT = 30000;
     /** 等待用户在车机上点击“允许 USB 调试”的最长时间 */
     private static final int AUTH_CONFIRM_TIMEOUT = 120000;
+
+    /** 发送 OPEN 后等待 OKAY 的超时时间 */
+    private static final int CHANNEL_OPEN_TIMEOUT = 15000;
+    /** Shell 命令等待输出的超时时间（安装大 APK 可能较慢） */
+    private static final int SHELL_IO_TIMEOUT = 180000;
+    /** 每个通道最多缓存多少条“迟到消息”，防止异常情况下内存增长 */
+    private static final int MAX_BACKLOG_PER_CHANNEL = 64;
     
     // ADB协议命令
     private static final String CMD_CONNECT = "host:connect:%s:%d";
@@ -411,6 +418,19 @@ public class AdbClient {
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final long connectTime;
         private final AtomicInteger localIdCounter = new AtomicInteger(1);  // 新增
+
+        /**
+         * 通道号(localId) -> 迟到的其它通道消息。
+         *
+         * <p>adbd 是多路复用的：上一条命令的 WRTE/CLSE 可能在我们打开新通道之后才到达。
+         * 如果不按 arg1(接收方 localId) 归档，就会被误认为新命令的响应，
+         * 从而出现“上一条命令的输出被当成当前命令结果”“安装实际成功却报告失败”等问题。
+         */
+        private final java.util.Map<Integer, java.util.ArrayDeque<AdbMessage>> channelBacklog =
+                new java.util.HashMap<>();
+
+        /** 本次连接是否通过“发送公钥 + 用户确认”完成认证（即设备此前不信任本机密钥） */
+        private volatile boolean authorizedWithUserPrompt;
     
         AdbConnection(Socket socket, String serial,
                       DataInputStream input, DataOutputStream output) throws IOException {
@@ -429,6 +449,47 @@ public class AdbClient {
             return localIdCounter.getAndIncrement();
         }
     
+        /** 暂存一条不属于当前通道的消息，等对应通道读取时再取出 */
+        synchronized void stashMessage(AdbMessage msg) {
+            java.util.ArrayDeque<AdbMessage> queue = channelBacklog.get(msg.arg1);
+            if (queue == null) {
+                queue = new java.util.ArrayDeque<>();
+                channelBacklog.put(msg.arg1, queue);
+            }
+            if (queue.size() >= MAX_BACKLOG_PER_CHANNEL) {
+                queue.pollFirst();
+            }
+            queue.addLast(msg);
+        }
+
+        /** 取出指定通道已暂存的消息，没有则返回 null */
+        synchronized AdbMessage pollStashedMessage(int localId) {
+            java.util.ArrayDeque<AdbMessage> queue = channelBacklog.get(localId);
+            if (queue == null || queue.isEmpty()) {
+                return null;
+            }
+            AdbMessage msg = queue.pollFirst();
+            if (queue.isEmpty()) {
+                channelBacklog.remove(localId);
+            }
+            return msg;
+        }
+
+        /** 丢弃指定通道的暂存消息（通道结束后调用，避免内存堆积） */
+        synchronized void discardStashedMessages(int localId) {
+            channelBacklog.remove(localId);
+        }
+
+        /** 清空所有暂存消息（连接异常/关闭时调用） */
+        synchronized void clearBacklog() {
+            channelBacklog.clear();
+        }
+
+        /** 本次连接是否经过“用户点允许”才完成认证 */
+        public boolean wasAuthorizedWithUserPrompt() { return authorizedWithUserPrompt; }
+
+        void markAuthorizedWithUserPrompt() { authorizedWithUserPrompt = true; }
+
         public String getSerial() { return serial; }
         public long getConnectTime() { return connectTime; }
         public boolean isClosed() { return closed.get() || socket.isClosed(); }
@@ -438,6 +499,7 @@ public class AdbClient {
             if (closed.compareAndSet(false, true)) {
                 long duration = System.currentTimeMillis() - connectTime;
                 logI(tag, "关闭连接 | 持续时间=" + duration + "ms");
+                clearBacklog();
                 try { socket.close(); } catch (Exception ignored) {}
             }
         }
@@ -508,6 +570,7 @@ public class AdbClient {
     public static AdbConnectionResult connect(String host, int port, KeyPair keyPair) {
         String tag = "Connect[" + host + ":" + port + "]";
         Socket socket = null;
+        boolean publicKeyAuthUsed = false;
         logI(tag, "========== 开始ADB连接 ==========");
         try {
             // 1. 建立TCP连接
@@ -560,33 +623,42 @@ public class AdbClient {
                 while (response != null && response.command == A_AUTH) {
                     if (response.arg0 == AUTH_TYPE_TOKEN) {
                         if (!signatureSent) {
-                            logI(tag, "步骤4/6: 收到AUTH TOKEN，先尝试签名认证...");
+                            signatureSent = true;
+                            logI(tag, "步骤4/6: 收到AUTH TOKEN，先尝试用持久化密钥签名认证...");
                             if (response.payload == null || response.payload.length == 0) {
                                 logE(tag, "AUTH TOKEN 为空");
                                 try { socket.close(); } catch (Exception ignored) {}
                                 return new AdbConnectionResult(false, "AUTH TOKEN 为空", null);
                             }
-                            long signStart = System.currentTimeMillis();
-                            byte[] signature = signToken(response.payload, keyPair);
-                            long signTime = System.currentTimeMillis() - signStart;
-                            logD(tag, "发送签名 | 大小=" + signature.length + " bytes | 签名耗时=" + signTime + "ms");
-                            sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_SIGNATURE, 0, signature, tag);
-                            signatureSent = true;
-                            // 签名后设备会立即返回 CNXN 或新的 AUTH TOKEN
-                            response = readAdbMessageRaw(in, tag);
-                            if (response == null) {
-                                logE(tag, "签名后无响应");
-                                try { socket.close(); } catch (Exception ignored) {}
-                                return new AdbConnectionResult(false, "签名后无响应", null);
+                            try {
+                                long signStart = System.currentTimeMillis();
+                                byte[] signature = signToken(response.payload, keyPair);
+                                long signTime = System.currentTimeMillis() - signStart;
+                                logD(tag, "发送签名 | 大小=" + signature.length + " bytes | 签名耗时=" + signTime + "ms");
+                                sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_SIGNATURE, 0, signature, tag);
+                                // 签名后设备会立即返回 CNXN 或新的 AUTH TOKEN
+                                response = readAdbMessageRaw(in, tag);
+                                if (response == null) {
+                                    logE(tag, "签名后无响应");
+                                    try { socket.close(); } catch (Exception ignored) {}
+                                    return new AdbConnectionResult(false, "签名后无响应", null);
+                                }
+                                logD(tag, "收到签名响应 | command=0x" + Integer.toHexString(response.command).toUpperCase() +
+                                           " | arg0=" + response.arg0);
+                                if (response.command == A_AUTH && response.arg0 == AUTH_TYPE_TOKEN) {
+                                    // 设备 adb_keys 里还没有本机公钥：这是首次连接的正常流程，不是签名算法错误
+                                    logI(tag, "设备尚未信任本机ADB密钥（首次连接），改走公钥授权");
+                                }
+                                continue;
+                            } catch (Exception signError) {
+                                // 签名算法/密钥异常时不要让整次连接失败，直接退化为公钥授权
+                                logW(tag, "本机签名不可用，直接改用公钥授权: " + signError.getMessage());
                             }
-                            logD(tag, "收到签名响应 | command=0x" + Integer.toHexString(response.command).toUpperCase() +
-                                       " | arg0=" + response.arg0);
-                            continue;
                         }
 
                         if (!publicKeySent) {
-                            // 走到这里说明设备拒绝了签名，说明这是首次授权 / key 不在 adb_keys 中
-                            logI(tag, "步骤5/6: 签名被拒绝，发送公钥，等待用户在车机上点击“允许”（如界面有“始终允许”请勾选）...");
+                            logI(tag, "步骤5/6: 发送公钥，等待用户在车机上点击“允许”（如界面有“始终允许”请勾选）...");
+                            logI(tag, "        本机ADB密钥指纹=" + getPublicKeyFingerprint(keyPair.getPublic()));
                             byte[] publicKey = encodePublicKey(keyPair.getPublic());
                             sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_RSAPUBLICKEY, 0, publicKey, tag);
                             logD(tag, "公钥已发送 | 大小=" + publicKey.length + " bytes");
@@ -595,6 +667,7 @@ public class AdbClient {
                             response = readAdbMessageRaw(in, tag, AUTH_CONFIRM_TIMEOUT);
                             if (response == null) {
                                 logE(tag, "等待用户确认超时（" + (AUTH_CONFIRM_TIMEOUT / 1000) + "秒）");
+                                logE(tag, "如车机没有弹出授权框，请在开发者选项中重新开关一次 USB/无线调试后重试");
                                 try { socket.close(); } catch (Exception ignored) {}
                                 return new AdbConnectionResult(false, "等待用户确认超时", null);
                             }
@@ -603,7 +676,7 @@ public class AdbClient {
                             continue;
                         }
 
-                        logE(tag, "已发送公钥后仍收到AUTH TOKEN，可能用户拒绝或公钥无效");
+                        logE(tag, "已发送公钥后仍收到AUTH TOKEN，可能用户在车机上点了拒绝");
                         try { socket.close(); } catch (Exception ignored) {}
                         return new AdbConnectionResult(false, "认证失败：用户拒绝或公钥无效", null);
                     }
@@ -612,6 +685,7 @@ public class AdbClient {
                         // 少数 adbd 会直接要求公钥；按设备要求发送并等待确认
                         if (!publicKeySent) {
                             logI(tag, "设备请求公钥，发送公钥并等待用户确认...");
+                            logI(tag, "        本机ADB密钥指纹=" + getPublicKeyFingerprint(keyPair.getPublic()));
                             byte[] publicKey = encodePublicKey(keyPair.getPublic());
                             sendAdbRawMessage(out, A_AUTH, AUTH_TYPE_RSAPUBLICKEY, 0, publicKey, tag);
                             publicKeySent = true;
@@ -632,6 +706,11 @@ public class AdbClient {
                     try { socket.close(); } catch (Exception ignored) {}
                     return new AdbConnectionResult(false, "未知AUTH类型: " + response.arg0, null);
                 }
+
+                if (publicKeySent) {
+                    publicKeyAuthUsed = true;
+                    logI(tag, "认证完成：本机密钥已提交给设备，车机下次连接可直接使用签名认证");
+                }
             }
             // 检查握手是否成功（应该是 CNXN 响应）
             if (response.command == A_CNXN) {
@@ -643,6 +722,9 @@ public class AdbClient {
                 String serial = host + ":" + port;
                 logI(tag, "握手成功 | 设备信息=" + deviceInfo);
                 AdbConnection conn = new AdbConnection(socket, serial, in, out);
+                if (publicKeyAuthUsed) {
+                    conn.markAuthorizedWithUserPrompt();
+                }
                 logI(tag, "========== 连接成功 ✓ ==========");
                 return new AdbConnectionResult(true, "连接成功: " + serial + 
                                                (deviceInfo.isEmpty() ? "" : " [" + deviceInfo + "]"), conn);
@@ -752,7 +834,7 @@ public class AdbClient {
         }
         
         if (waited >= maxWaitTime) {
-            logE(tag, "等待数据超时 | 已等待=" + waited + "ms");
+            logD(tag, "等待数据超时 | 已等待=" + waited + "ms");
             return null;
         }
         
@@ -817,6 +899,52 @@ public class AdbClient {
     }
     
     /**
+     * 读取属于指定通道(localId)的消息。
+     *
+     * <p>adbd 的通道是多路复用的：上一条命令的 WRTE/CLSE 可能在新通道打开之后才到达。
+     * 这里把 arg1(接收方 localId) 不等于当前通道的消息按通道号暂存，
+     * 避免把别条命令的输出/关闭消息误当成当前命令的响应。
+     */
+    private static AdbMessage readMessageForChannel(AdbConnection conn, int localId,
+                                                    int maxWaitTime, String tag) throws IOException {
+        AdbMessage stashed = conn.pollStashedMessage(localId);
+        if (stashed != null) {
+            logD(tag, "取出暂存消息 | localId=" + localId + " | cmd=0x" +
+                    Integer.toHexString(stashed.command).toUpperCase());
+            return stashed;
+        }
+
+        long deadline = System.currentTimeMillis() + Math.max(1000, maxWaitTime);
+        while (true) {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                logW(tag, "通道 localId=" + localId + " 等待消息超时（" + (maxWaitTime / 1000) + "s）");
+                return null;
+            }
+            if (conn.isClosed()) {
+                logW(tag, "连接已关闭，停止等待通道 localId=" + localId + " 的消息");
+                return null;
+            }
+            AdbMessage msg = readAdbMessageRaw(conn.input, tag, (int) Math.min(remaining, 10000));
+            if (msg == null) {
+                // 本轮没有数据：命令可能仍在执行，继续等到总超时
+                continue;
+            }
+
+            if (msg.command == A_OKAY || msg.command == A_WRTE || msg.command == A_CLSE) {
+                if (msg.arg1 != localId) {
+                    logD(tag, "暂存其它通道的迟到消息 | cmd=0x" +
+                            Integer.toHexString(msg.command).toUpperCase() +
+                            " | 消息localId=" + msg.arg1 + " | 当前localId=" + localId);
+                    conn.stashMessage(msg);
+                    continue;
+                }
+            }
+            return msg;
+        }
+    }
+
+    /**
      * 自动生成密钥对连接
      */
     public static AdbConnectionResult connect(String host, int port) {
@@ -835,183 +963,223 @@ public class AdbClient {
     }
     
     /**
-     * 执行ADB Shell命令（使用已建立的连接）
-     * @param connection ADB连接对象
-     * @param command 要执行的shell命令
-     * @return Shell执行结果
-     */
-    // ==================== 修改 executeShell ====================
-    /**
-     * 执行ADB Shell命令（修复版 - 正确管理 localId/remoteId）
+     * 执行ADB Shell命令（使用已建立的连接）。
+     *
+     * <p>关键点：
+     * <ul>
+     *   <li>按 localId 过滤消息：上一条命令迟到的 WRTE/CLSE 不会被当成当前命令的响应；</li>
+     *   <li>命令末尾追加哨兵，取到真实退出码（legacy shell 通道本身不回传退出码）；</li>
+     *   <li>通道只关闭一次，避免多余 CLSE 消息污染下一条命令。</li>
+     * </ul>
      */
     public static ShellResult executeShell(AdbConnection connection, String command) {
         String tag = "Shell[" + connection.serial + "]";
-    
-        logI(tag, "========== 执行命令: '" + command.substring(0, Math.min(300, command.length())).trim() + "' ==========");
-    
+        logI(tag, "========== 执行命令: '" +
+                command.substring(0, Math.min(300, command.length())).trim() + "' ==========");
+
+        if (connection.isClosed()) {
+            logE(tag, "连接已关闭，无法执行");
+            return new ShellResult(-1, "", "连接已关闭");
+        }
+
+        DataOutputStream out = connection.output;
+        int localId = connection.nextLocalId();
+
+        // legacy shell 通道不回传退出码，这里追加哨兵：echo '__ADB_EXIT_x__'$?
+        final String exitMarker = "__ADB_EXIT_" + localId + "_"
+                + Math.abs(System.nanoTime() % 1000000L) + "__";
+        String shellPayload = "shell:" + command + "; echo '" + exitMarker + "'$?" + "\0";
+        String payloadPreview = shellPayload.replace("\0", "\\0");
+
         try {
-            if (connection.isClosed()) {
-                logE(tag, "连接已关闭，无法执行");
-                return new ShellResult(-1, "", "连接已关闭");
-            }
-    
-            DataOutputStream out = connection.output;
-            DataInputStream in = connection.input;
-    
-            // 使用递增的 local-id（从1开始，避免与系统冲突）
-            int localId = connection.nextLocalId();
-            
-            // 1. 打开Shell通道
-            // 格式: "shell:command\0" 或 "shell,arg1,arg2:command\0"（对于exec）
-            String shellPayload = "shell:" + command + "\0";
-            
-            logD(tag, "步骤1: 打开Shell通道 | localId=" + localId + " | payload=" + 
-                       shellPayload.replace("\0", "\\0").substring(0, Math.min(300, shellPayload.length())).trim());
-            
-            sendShellMessage(out, A_OPEN, localId, 0x00000000, 
-                             shellPayload.getBytes(StandardCharsets.UTF_8), tag);
-    
-            // 2. 等待OKAY 或 CLSE
+            logD(tag, "步骤1: 打开Shell通道 | localId=" + localId + " | payload=" +
+                    payloadPreview.substring(0, Math.min(300, payloadPreview.length())));
+
+            sendShellMessage(out, A_OPEN, localId, 0x00000000,
+                    shellPayload.getBytes(StandardCharsets.UTF_8), tag);
+
+            // 2. 只接受属于本通道(localId)的消息
             logD(tag, "步骤2: 等待通道响应...");
-            AdbMessage response = readAdbMessageRaw(in, tag);
-            
+            AdbMessage response = readMessageForChannel(connection, localId, CHANNEL_OPEN_TIMEOUT, tag);
+
             if (response == null) {
-                logE(tag, "无法打开Shell通道：无响应（null）");
+                logE(tag, "无法打开Shell通道：无响应");
+                connection.discardStashedMessages(localId);
                 return new ShellResult(-1, "", "无法打开Shell通道：无响应");
             }
-            
+
             logD(tag, "收到通道响应 | cmd=0x" + Integer.toHexString(response.command).toUpperCase() +
-                       " | arg0=" + response.arg0 + " | arg1=" + response.arg1);
-    
+                    " | arg0=" + response.arg0 + " | arg1=" + response.arg1);
+
             if (response.command == A_CLSE) {
-                // 命令被立即拒绝
-                String reason = "";
-                if (response.payload != null) {
-                    reason = new String(response.payload, StandardCharsets.UTF_8).trim();
-                }
-                logE(tag, "Shell通道被拒绝 | reason=" + reason);
+                String reason = payloadText(response.payload);
+                logW(tag, "Shell通道被拒绝 | reason=" + reason);
+                connection.discardStashedMessages(localId);
                 return new ShellResult(-1, "", "Shell被拒绝: " + reason);
             }
-            
-            if (response.command != A_OKAY) {
-                logE(tag, "无法打开Shell通道 | 期望=OKAY | 实际=0x" + 
-                          Integer.toHexString(response.command).toUpperCase());
-                return new ShellResult(-1, "", 
-                    "无法打开Shell通道: 0x" + Integer.toHexString(response.command));
-            }
-    
+
             int remoteId = response.arg0;
-            // response.arg1 应该是我们的 localId
-            logD(tag, "Shell通道已打开 ✓ | localId=" + localId + " | remoteId=" + remoteId);
-    
-            // 3. 读取输出数据
             StringBuilder stdout = new StringBuilder();
             StringBuilder stderr = new StringBuilder();
-            boolean shellClosed = false;
             int writeCount = 0;
             long totalBytes = 0;
-    
+            boolean channelClosedByPeer = false;
+
+            if (response.command == A_WRTE) {
+                // 极少见：adbd 未发 OKAY 就直接给数据，按通道已打开处理
+                writeCount++;
+                appendPayload(stdout, response.payload);
+                totalBytes += payloadLength(response.payload);
+                sendShellMessage(out, A_OKAY, localId, remoteId, null, tag);
+                logW(tag, "未收到OKAY直接收到WRTE，已按通道已打开处理 | remoteId=" + remoteId);
+            } else if (response.command != A_OKAY) {
+                logE(tag, "无法打开Shell通道 | 期望=OKAY | 实际=0x" +
+                        Integer.toHexString(response.command).toUpperCase());
+                connection.discardStashedMessages(localId);
+                return new ShellResult(-1, "", "无法打开Shell通道: 0x" +
+                        Integer.toHexString(response.command));
+            } else {
+                logD(tag, "Shell通道已打开 ✓ | localId=" + localId + " | remoteId=" + remoteId);
+            }
+
+            // 3. 读取输出数据
             logD(tag, "步骤3: 读取命令输出...");
-    
-            while (!shellClosed) {
-                response = readAdbMessageRaw(in, tag);
+            while (!channelClosedByPeer) {
+                response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
                 if (response == null) {
-                    logW(tag, "读取到null消息，可能连接断开 | 已读取=" + writeCount + "块");
-                    shellClosed = true;
+                    logW(tag, "等待命令输出超时（" + (SHELL_IO_TIMEOUT / 1000) + "s） | 已读取=" + writeCount + "块");
                     break;
                 }
-    
+
                 switch (response.command) {
                     case A_WRTE:
                         writeCount++;
-                        String data = new String(response.payload, StandardCharsets.UTF_8);
-                        stdout.append(data);
-                        totalBytes += response.payload.length;
-    
+                        appendPayload(stdout, response.payload);
+                        totalBytes += payloadLength(response.payload);
                         if (writeCount <= 3) {
-                            logD(tag, "数据块#" + writeCount + " | 大小=" + response.payload.length +
-                                       " bytes | 内容='" + 
-                                       data.substring(0, Math.min(60, data.length()))
-                                           .replace("\n", "\\n") + 
-                                       (data.length() > 60 ? "..." : "") + "'");
+                            String data = payloadText(response.payload);
+                            logD(tag, "数据块#" + writeCount + " | 大小=" + payloadLength(response.payload) +
+                                    " bytes | 内容='" +
+                                    data.substring(0, Math.min(60, data.length())).replace("\n", "\\n") +
+                                    (data.length() > 60 ? "..." : "") + "'");
                         } else if (writeCount % 100 == 0) {
-                            logD(tag, "数据块#" + writeCount + " | 大小=" + response.payload.length +
-                                       " bytes | 累计=" + totalBytes + " bytes");
+                            logD(tag, "数据块#" + writeCount + " | 累计=" + totalBytes + " bytes");
                         }
-    
-                        // 发送OKAY确认（注意：arg0=remoteId, arg1=localId）
+                        // 流控确认：arg0=本方localId, arg1=对端remoteId
                         sendShellMessage(out, A_OKAY, localId, remoteId, null, tag);
                         break;
-    
-                    case A_CLSE:
-                        // Shell远程关闭
-                        shellClosed = true;
-                        int closeRemoteId = response.arg0;
-                        logD(tag, "Shell通道远程关闭 | remoteId=" + closeRemoteId + 
-                                   " | 总数据块=" + writeCount + " | 总字节=" + totalBytes + " bytes");
-                        
-                        // 如果payload有内容，可能是退出码
-                        if (response.payload != null && response.payload.length > 0) {
-                            String closeData = new String(response.payload, StandardCharsets.UTF_8);
+
+                    case A_CLSE: {
+                        channelClosedByPeer = true;
+                        logD(tag, "Shell通道远程关闭 | remoteId=" + response.arg0 +
+                                " | 总数据块=" + writeCount + " | 总字节=" + totalBytes + " bytes");
+                        // CLSE 的 payload 正常为空，若带内容只作为提示信息记录（不是退出码）
+                        String closeData = payloadText(response.payload);
+                        if (!closeData.isEmpty()) {
                             logD(tag, "关闭附带数据: " + closeData.trim());
                             stderr.append(closeData);
                         }
-                        
-                        // 发送CLSE确认
-                        sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
                         break;
-    
+                    }
+
                     case A_OKAY:
-                        // 就绪确认（可能在WRTE之前）
-                        logD(tag, "收到OKAY | localId=" + response.arg0 + 
-                                   " | remoteId=" + response.arg1);
+                        logD(tag, "收到OKAY | arg0=" + response.arg0 + " | arg1=" + response.arg1);
                         break;
-    
-                    default:
-                        if (response.payload != null && response.payload.length > 0) {
-                            String extra = new String(response.payload, StandardCharsets.UTF_8);
-                            logW(tag, "未知响应 | cmd=0x" + 
-                                      Integer.toHexString(response.command).toUpperCase() +
-                                      " | data=" + extra.substring(0, Math.min(100, extra.length())));
-                            stderr.append("[UNKNOWN:").append(response.command).append("]").append(extra);
-                        } else {
-                            logW(tag, "未知响应 | cmd=0x" + 
-                                      Integer.toHexString(response.command).toUpperCase());
-                        }
+
+                    default: {
+                        String extra = payloadText(response.payload);
+                        logW(tag, "未知响应 | cmd=0x" +
+                                Integer.toHexString(response.command).toUpperCase() +
+                                (extra.isEmpty() ? "" :
+                                        " | data=" + extra.substring(0, Math.min(100, extra.length()))));
                         break;
+                    }
                 }
             }
-    
-            // 4. 确保本地关闭
-            sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
-    
+
+            // 4. 通道只关闭一次：对端已关闭时不再重复发 CLSE（重复 CLSE 会污染后续命令）
+            if (!channelClosedByPeer) {
+                sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
+            }
+            connection.discardStashedMessages(localId);
+
+            // 5. 从哨兵行解析真实退出码，并把哨兵从输出中剔除
             String stdoutStr = stdout.toString();
+            int exitCode = -1;
+            int markerIndex = stdoutStr.lastIndexOf(exitMarker);
+            if (markerIndex >= 0) {
+                int valueStart = markerIndex + exitMarker.length();
+                int valueEnd = valueStart;
+                while (valueEnd < stdoutStr.length()) {
+                    char c = stdoutStr.charAt(valueEnd);
+                    if ((c >= '0' && c <= '9') || c == '-') {
+                        valueEnd++;
+                    } else {
+                        break;
+                    }
+                }
+                if (valueEnd > valueStart) {
+                    try {
+                        exitCode = Integer.parseInt(stdoutStr.substring(valueStart, valueEnd));
+                    } catch (NumberFormatException ignored) {
+                        exitCode = -1;
+                    }
+                }
+                int lineStart = stdoutStr.lastIndexOf('\n', markerIndex);
+                int lineEnd = valueEnd;
+                if (lineEnd < stdoutStr.length() && stdoutStr.charAt(lineEnd) == '\r') {
+                    lineEnd++;
+                }
+                if (lineEnd < stdoutStr.length() && stdoutStr.charAt(lineEnd) == '\n') {
+                    lineEnd++;
+                }
+                stdoutStr = stdoutStr.substring(0, Math.max(0, lineStart + 1)) + stdoutStr.substring(lineEnd);
+            } else if (channelClosedByPeer) {
+                // 兼容旧行为：命令正常结束但没取到哨兵时按成功处理
+                exitCode = 0;
+            }
+
             String stderrStr = stderr.toString();
-    
-            logI(tag, "========== 执行完成 | 数据块=" + writeCount + 
-                     " | stdout=" + stdoutStr.length() + " bytes" +
-                     " | stderr=" + stderrStr.length() + " bytes ==========");
-    
+            logI(tag, "========== 执行完成 | 退出码=" + exitCode + " | 数据块=" + writeCount +
+                    " | stdout=" + stdoutStr.length() + " bytes | stderr=" + stderrStr.length() + " bytes ==========");
             if (!stdoutStr.isEmpty() && stdoutStr.length() <= 300) {
                 logD(tag, "STDOUT:\n" + stdoutStr.trim());
             } else if (!stdoutStr.isEmpty()) {
-                logD(tag, "STDOUT(前300字符):\n" + 
-                      stdoutStr.substring(0, Math.min(300, stdoutStr.length())).trim() + "...");
+                logD(tag, "STDOUT(前300字符):\n" +
+                        stdoutStr.substring(0, Math.min(300, stdoutStr.length())).trim() + "...");
             }
-    
             if (!stderrStr.isEmpty()) {
                 logW(tag, "STDERR:\n" + stderrStr.trim());
             }
-    
-            return new ShellResult(0, stdoutStr, stderrStr);
-    
+
+            return new ShellResult(exitCode, stdoutStr, stderrStr);
+
         } catch (SocketTimeoutException e) {
             logE(tag, "Socket超时", e);
+            connection.discardStashedMessages(localId);
             return new ShellResult(-1, "", "Socket超时: " + e.getMessage());
         } catch (Exception e) {
             logE(tag, "执行异常", e);
             logD(tag, "异常堆栈:\n" + getStackTrace(e));
+            connection.discardStashedMessages(localId);
             return new ShellResult(-1, "", "执行异常: " + e.getMessage());
+        }
+    }
+
+    /** 读取 payload 长度（null 视为 0）。 */
+    private static int payloadLength(byte[] payload) {
+        return payload == null ? 0 : payload.length;
+    }
+
+    /** payload 转字符串（null 视为空串）。 */
+    private static String payloadText(byte[] payload) {
+        return payload == null ? "" : new String(payload, StandardCharsets.UTF_8);
+    }
+
+    /** 追加 payload 到输出缓冲。 */
+    private static void appendPayload(StringBuilder sb, byte[] payload) {
+        if (payload != null && payload.length > 0) {
+            sb.append(new String(payload, StandardCharsets.UTF_8));
         }
     }
     
@@ -1313,6 +1481,29 @@ public class AdbClient {
                 new RSAPublicKeySpec(n, BigInteger.valueOf(e)));
     }
 
+    /**
+     * 计算 ADB 公钥指纹（取 android_pubkey 编码的 SHA-256 前 8 字节），
+     * 便于在日志里和车机 /data/misc/adb/adb_keys 里的内容核对。
+     */
+    private static String getPublicKeyFingerprint(PublicKey publicKey) {
+        try {
+            if (!(publicKey instanceof RSAPublicKey)) {
+                return "unknown";
+            }
+            RSAPublicKey rsa = (RSAPublicKey) publicKey;
+            byte[] blob = androidPubkeyEncode(rsa.getModulus(), rsa.getPublicExponent());
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] hash = digest.digest(blob);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 8 && i < hash.length; i++) {
+                sb.append(String.format(Locale.US, "%02x", hash[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "unknown";
+        }
+    }
+
     private static int readIntLE(byte[] data, int offset) {
         return (data[offset] & 0xff)
                 | ((data[offset + 1] & 0xff) << 8)
@@ -1343,7 +1534,15 @@ public class AdbClient {
             signature.initSign(keyPair.getPrivate());
             signature.update(token);
             byte[] sig = signature.sign();
-            logD(tag, "签名完成 | 签名长度=" + sig.length + " bytes");
+            // 本地先自检一次：adbd 用 SHA1+RSA(PKCS#1 v1.5) 校验，若本地校验都不过，
+            // 说明密钥/算法有问题，直接抛异常让上层改走公钥授权，避免发一个注定被拒绝的签名。
+            java.security.Signature verifier = java.security.Signature.getInstance("SHA1withRSA");
+            verifier.initVerify(keyPair.getPublic());
+            verifier.update(token);
+            if (!verifier.verify(sig)) {
+                throw new IllegalStateException("本地验签失败：签名与当前密钥不匹配");
+            }
+            logD(tag, "签名完成并通过本地校验 | 签名长度=" + sig.length + " bytes");
             return sig;
         } catch (Exception e) {
             logE(tag, "签名失败", e);
@@ -1733,7 +1932,7 @@ public class AdbClient {
                 ("shell:" + shellCmd + "\0").getBytes(StandardCharsets.UTF_8), tag);
         
         // 等待OKAY响应
-        AdbMessage response = readAdbMessageRaw(in, tag);
+        AdbMessage response = readMessageForChannel(connection, localId, CHANNEL_OPEN_TIMEOUT, tag);
         if (response == null || response.command != A_OKAY) {
             logE(tag, "Shell通道打开失败 | command=0x" + 
                  Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -1766,7 +1965,7 @@ public class AdbClient {
                 // 读取设备响应（OKAY流控确认 或 WRTE stdout数据）
                 boolean gotOkay = false;
                 while (!gotOkay) {
-                    response = readAdbMessageRaw(in, tag);
+                    response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
                     if (response == null) {
                         logE(tag, "流式写入中断: 无响应");
                         sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
@@ -1859,7 +2058,7 @@ public class AdbClient {
                 ("shell:" + shellCmd + "\0").getBytes(StandardCharsets.UTF_8), tag);
         
         // 等待OKAY响应
-        AdbMessage response = readAdbMessageRaw(in, tag);
+        AdbMessage response = readMessageForChannel(connection, localId, CHANNEL_OPEN_TIMEOUT, tag);
         if (response == null || response.command != A_OKAY) {
             logE(tag, "Shell通道打开失败 | command=0x" + 
                  Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -1895,7 +2094,7 @@ public class AdbClient {
                 // 读取设备响应（OKAY流控确认 或 WRTE stdout数据）
                 boolean gotOkay = false;
                 while (!gotOkay) {
-                    response = readAdbMessageRaw(in, tag);
+                    response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
                     if (response == null) {
                         logE(tag, "流式写入中断: 无响应");
                         sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
@@ -1989,7 +2188,7 @@ public class AdbClient {
                     syncTarget.getBytes(StandardCharsets.UTF_8), tag);
             
             // 等待通道打开响应
-            AdbMessage response = readAdbMessageRaw(in, tag);
+            AdbMessage response = readMessageForChannel(connection, localId, CHANNEL_OPEN_TIMEOUT, tag);
             if (response == null || response.command != A_OKAY) {
                 logE(tag, "SYNC通道打开失败 | command=0x" + 
                      Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -2012,7 +2211,7 @@ public class AdbClient {
             sendShellMessage(out, A_WRTE, localId, remoteId, sendMsg, tag);
             
             // 等待OKAY
-            response = readAdbMessageRaw(in, tag);
+            response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
             if (response == null || response.command != A_OKAY) {
                 logE(tag, "SEND命令失败 | command=0x" + 
                      Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -2044,7 +2243,7 @@ public class AdbClient {
                 sendShellMessage(out, A_WRTE, localId, remoteId, dataMsg, tag);
                 
                 // 等待OKAY确认
-                response = readAdbMessageRaw(in, tag);
+                response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
                 if (response == null || response.command != A_OKAY) {
                     logE(tag, "DATA块#" + chunkIndex + "确认失败 | command=0x" + 
                          Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -2080,7 +2279,7 @@ public class AdbClient {
             
             // 5. 等待最终响应（OKAY或FAIL）
             logD(tag, "步骤5: 等待设备处理完成...");
-            response = readAdbMessageRaw(in, tag);
+            response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
             if (response == null) {
                 logE(tag, "SYNC推送超时: 无响应");
                 sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
@@ -2358,7 +2557,7 @@ public class AdbClient {
                 filePayload.getBytes(StandardCharsets.UTF_8), tag);
         
         // 2. 等待OKAY响应
-        AdbMessage response = readAdbMessageRaw(in, tag);
+        AdbMessage response = readMessageForChannel(connection, localId, CHANNEL_OPEN_TIMEOUT, tag);
         if (response == null) {
             logE(tag, "文件打开失败：无响应");
             return new ShellResult(-1, "", "文件打开失败：无响应");
@@ -2404,7 +2603,7 @@ public class AdbClient {
                 // 读取设备响应（OKAY流控确认）
                 boolean gotOkay = false;
                 while (!gotOkay) {
-                    response = readAdbMessageRaw(in, tag);
+                    response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
                     if (response == null) {
                         logE(tag, "原生写入中断: 无响应");
                         sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
@@ -2524,7 +2723,7 @@ public class AdbClient {
                 filePayload.getBytes(StandardCharsets.UTF_8), tag);
         
         // 2. 等待OKAY响应
-        AdbMessage response = readAdbMessageRaw(in, tag);
+        AdbMessage response = readMessageForChannel(connection, localId, CHANNEL_OPEN_TIMEOUT, tag);
         if (response == null || response.command != A_OKAY) {
             logE(tag, "文件打开失败 | command=0x" + 
                  Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -2558,7 +2757,7 @@ public class AdbClient {
                 // 等待OKAY确认
                 boolean gotOkay = false;
                 while (!gotOkay) {
-                    response = readAdbMessageRaw(in, tag);
+                    response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
                     if (response == null) {
                         logE(tag, "写入中断: 无响应");
                         sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
@@ -2648,7 +2847,7 @@ public class AdbClient {
             sendShellMessage(out, A_OPEN, localId, 0x00000000,
                     syncTarget.getBytes(StandardCharsets.UTF_8), tag);
             
-            AdbMessage response = readAdbMessageRaw(in, tag);
+            AdbMessage response = readMessageForChannel(connection, localId, CHANNEL_OPEN_TIMEOUT, tag);
             if (response == null || response.command != A_OKAY) {
                 logE(tag, "SYNC通道打开失败 | command=0x" + 
                      Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -2669,7 +2868,7 @@ public class AdbClient {
             
             sendShellMessage(out, A_WRTE, localId, remoteId, sendMsg, tag);
             
-            response = readAdbMessageRaw(in, tag);
+            response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
             if (response == null || response.command != A_OKAY) {
                 logE(tag, "SEND命令失败 | command=0x" + 
                      Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -2699,7 +2898,7 @@ public class AdbClient {
                 sendShellMessage(out, A_WRTE, localId, remoteId, dataMsg, tag);
                 
                 // 等待OKAY确认
-                response = readAdbMessageRaw(in, tag);
+                response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
                 if (response == null || response.command != A_OKAY) {
                     logE(tag, "DATA块确认失败 | command=0x" + 
                          Integer.toHexString(response != null ? response.command : 0).toUpperCase());
@@ -2732,7 +2931,7 @@ public class AdbClient {
             
             // 5. 等待最终响应
             logD(tag, "步骤5: 等待设备处理完成...");
-            response = readAdbMessageRaw(in, tag);
+            response = readMessageForChannel(connection, localId, SHELL_IO_TIMEOUT, tag);
             if (response == null) {
                 logE(tag, "SYNC推送超时: 无响应");
                 sendShellMessage(out, A_CLSE, localId, remoteId, null, tag);
